@@ -34,6 +34,7 @@ uv run pytest -q
 - [Architecture](docs/ARCHITECTURE.md)
 - [Assumptions](docs/ASSUMPTIONS.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Clause dependency graph](docs/LINKING.md): the core idea, typed clause links and dependency-closed retrieval
 - [Future scope](docs/FUTURE_SCOPE.md)
 - Build log: [RUNLOG.md](RUNLOG.md)
 

@@ -5,8 +5,8 @@ Four versions, built in order. Each one ends at a **review gate**: the agent sto
 | Version | Theme | Ends with | Comparison rows unlocked |
 |---|---|---|---|
 | **V1** | Data + dense MVP | Clean clause corpus, a working `ask` CLI, the eval harness, first dev numbers | a0, a |
-| **V2** | Hybrid + rerank | BM25, RRF, reranker, k-sweep, per-stage latency | b, c |
-| **V3** | Trust | Cross-refs, citation check, cost math, abstention, confidence + calibration, long-context baseline, judge, final test run with CIs | d, LC |
+| **V2** | Hybrid + rerank + graph build | BM25, RRF, reranker, k-sweep, per-stage latency; **clause dependency graph built at index time** ([LINKING.md](LINKING.md)) | b, c |
+| **V3** | Trust | **Dependency-closed retrieval (typed graph, exceptions first)**, citation check, cost math, abstention, confidence + calibration, long-context baseline, judge, final test run with CIs | d, LC |
 | **V4** | Product | FastAPI + SSE stages, React UI, comparison across policies, enrichment experiment, README results, benchmark release | (enrichment row) |
 
 ## Where every discussed idea lands
@@ -29,7 +29,9 @@ Four versions, built in order. Each one ends at a **review gate**: the agent sto
 | Cross-encoder reranker, recall@30 ceiling | V2 |
 | Final-k sweep (3/5/10/20) chart: recall vs precision | V2 |
 | Per-stage latency + cost columns | V2 |
-| Cross-ref expansion (1 hop + defined terms, cap 8) | V3 |
+| Clause dependency graph: OVERRIDES / EXCEPTION_OF / SUBJECT_TO / USES_DEFINITION / HAS_NOTE / LIMITED_BY_TABLE / REFERS_TO / SUMMARISED_BY edges (`ingest link`, edge QA) | V2 |
+| Dependency-closed expansion (in-edges for overrides, hub damping, budget 8, exceptions always included) | V3 |
+| Case fields gold_dependency_ids + decided_by_exception; closure recall, exception recall, failure taxonomy | before labelling → V3 |
 | Citation verification (id + fuzzy quote) | V3 |
 | Python cost math incl. proportionate deduction | V3 |
 | Abstention gates 1 & 2, τ tuned on dev | V3 |
