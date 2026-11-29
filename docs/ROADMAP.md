@@ -1,6 +1,6 @@
 # PolicyCheck: Versions
 
-Four versions, built in order. Each one ends at a **review gate**: the agent stops, Claude reviews the code and the numbers, Manav decides, and only then does the next version start.
+Four versions, built in order. Each one ends at a **review gate**: the agent stops, the code and numbers are reviewed, Manav decides, and only then does the next version start.
 
 | Version | Theme | Ends with | Comparison rows unlocked |
 |---|---|---|---|

@@ -1,4 +1,4 @@
-# Review: S1–S3 (Claude, 2026-11-29)
+# Review: S1–S3 (2026-11-29)
 
 **Verdict: S1 and S2 are accepted. S3 is NOT accepted yet.** The cleaning works on easy pages, but 4 defects would corrupt S4 (clause splitting) and every number after it. The fixes are small.
 

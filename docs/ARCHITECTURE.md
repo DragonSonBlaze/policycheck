@@ -44,7 +44,7 @@ ONLINE (per claim)
 | Component | Responsibility | Version |
 |---|---|---|
 | `ingest/` | manifest-driven fetch + sha check, extract, clean, segment, refs, chunk | V1 |
-| `index/` | embeddings → pgvector; BM25 per policy | V1 / V2 |
+| `index/` | **Dual index.** Dense: chunk embeddings in pgvector (V1). Sparse: BM25 per policy over clause text + header, built in memory from the `clause` table (V2). Both return clause_ids; fusion happens at clause level | V1 / V2 |
 | `retrieve/` | facets, dense, BM25, RRF, rerank, merge, xref expand | V1 → V3 |
 | `answer/` | verdict prompt, citation check, cost math, abstention, confidence | V1 → V3 |
 | `eval/` | case loader, runner per setup, metrics, rank log, bootstrap CIs, judge | V1 → V3 |

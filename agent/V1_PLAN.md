@@ -4,7 +4,7 @@
 - Give the agent **Prompt 0 (Master)** once at the start of the session.
 - Then give it the step prompts **S1 → S10 one at a time**.
 - After each step, the agent must stop and report, as described in "Report format".
-- Steps marked **[CHECKPOINT]** wait for Claude's or Manav's review before the next step starts.
+- Steps marked **[CHECKPOINT]** wait for a reviewer's sign-off before the next step starts.
 
 V1 goal: a clean clause corpus from 6 policies (9 PDFs), a working CLI `ask`, and an evaluation harness that produces the first dev-split numbers for setups **a0** and **a**.
 
@@ -136,7 +136,7 @@ Acceptance checks:
 - Chars after cleaning are between 80% and 100% of chars before, for every document (report the numbers).
 - Unit tests for C1–C7 pass (at least 2 cases per rule, including one "must NOT change" case).
 - Print 3 random cleaned paragraphs per document into the report for human eyeballing.
-STOP after this step: Claude reviews cleaning_report.md and the code.
+STOP after this step: the reviewer checks cleaning_report.md and the code.
 ```
 
 ---
@@ -199,7 +199,7 @@ Acceptance checks (per wording document):
 - Duplicate IDs at or under 2%.
 - Every clause has page_start ≤ page_end and non-empty text.
 - Unit tests with small synthetic text fixtures for M1–M3, sub-item non-splitting, ID composition and duplicate handling.
-STOP: Manav hand-checks the 50 review-sample clauses; Claude reviews the code and report.
+STOP: Manav hand-checks the 50 review-sample clauses; the reviewer checks the code and report.
 ```
 
 ---
@@ -378,7 +378,7 @@ and reports the two summary tables + `eval compare`. Those are the first real nu
 
 ---
 
-## V1 exit gate (Claude reviews)
+## V1 exit gate (review)
 - Cleaning report and segmentation review sample accepted (S3, S4 checkpoints).
 - `uv run pytest -q` passes.
 - 40 or more dev cases labelled by Manav; a0 and a runs exist, each with a `run_id`.

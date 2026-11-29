@@ -9,6 +9,24 @@ Not in V1–V4 unless measurement says otherwise. Each item names the problem it
 - **Fine-tuned embeddings** on the dev cases plus synthetic pairs. Only worth trying if recall plateaus.
 - **2-hop cross-references and a full reference graph** (GraphRAG-style). *Measure:* context recall on cases marked `needs_xref`.
 
+- **Learned sparse retrieval** (SPLADE) in place of BM25 for the sparse side of the hybrid index. *Measure:* recall@30 against BM25 at equal latency.
+
+## Caching
+Decided: PolicyCheck caches at every layer where the answer is deterministic for its key. One layer is banned outright.
+
+| Layer | Key | Status | Notes |
+|---|---|---|---|
+| Parsed clauses, chunks, embeddings | corpus SHA-256 + pipeline version | Built (V1: processed files + DB) | Rebuild only when the manifest or the ingest code changes |
+| LLM response cache (disk) | sha256(model + effort + system + user + schema) | Built (V1) | Makes eval reruns free and repeatable; `POLICYCHECK_NO_CACHE=1` bypasses it |
+| Query-embedding cache | exact query string + embedding model | Future | Small saving (about 50–100 ms per facet), but free |
+| BM25 index | policy_id + corpus version | V2 (built in memory at process start) | About 3k clauses builds in under 1 s; persist only if startup gets slow |
+| Reranker score cache | (query, clause_id, reranker model) | Future (with V2 reranker) | The biggest retrieval cost (1–3 s per claim); makes k-sweeps and eval reruns cheap |
+| Provider prompt caching | stable system prompt prefix (+ whole policy for the LC baseline) | Partly built (system prompt marked `cache_control`) | Needs a prefix of 1–4k+ tokens to engage; matters most for the long-context baseline |
+| Final-answer cache | normalised facts JSON + policy_id + index/prompt/model versions | Future (V4) | Exact match on extracted facts, never on raw text; invalidated by any version change |
+| ~~Semantic answer cache~~ | ~~query embedding similarity~~ | **Banned** | "Cataract at 14 months" and "at 26 months" embed almost identically but get opposite verdicts |
+
+*Measure:* cache hit rate, the p50 latency saved, and dollars per eval run, logged per run.
+
 ## Answering
 - **Missing-fact follow-up questions** ("Was the diabetes declared at purchase?") instead of answering "depends".
 - **Rider and endorsement support** (upload your policy schedule).

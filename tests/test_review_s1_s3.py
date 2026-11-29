@@ -1,4 +1,4 @@
-"""Reviewer stress tests for S1-S3 (written by Claude at the S3 checkpoint).
+"""Reviewer stress tests for S1-S3 (written at the S3 checkpoint).
 
 Two kinds of tests:
 - Synthetic unit tests that pin down cleaning behaviour on tricky inputs seen in the real corpus.
