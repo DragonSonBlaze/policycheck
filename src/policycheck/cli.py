@@ -2,7 +2,53 @@
 
 from __future__ import annotations
 
+from enum import Enum
+
 import typer
+from pgvector.psycopg import register_vector
+
+from policycheck.answer.context import fetch_clauses
+from policycheck.answer.render import TOP_SHOWN, render_retrieval, render_verdict
+from policycheck.answer.verdict import run_verdict
+from policycheck.config import load_settings
+from policycheck.eval.cases import CaseError
+from policycheck.eval.labelhelper import (
+    clause_by_id,
+    dense_candidates,
+    format_full,
+    format_listing,
+    keyword_candidates,
+    keywords,
+)
+from policycheck.eval.runner import compare_runs, run_eval
+from policycheck.index.db import connect
+from policycheck.index.load import rebuild as rebuild_index
+from policycheck.ingest.clean import clean_document, render_cleaning_report, write_pages_jsonl
+from policycheck.ingest.extract import extract_pdf
+from policycheck.ingest.fetch import fetch_corpus, format_fetch_table, load_manifest
+from policycheck.ingest.chunk import (
+    bge_token_counter,
+    build_chunks,
+    render_chunk_section,
+    write_chunks,
+)
+from policycheck.ingest.refs import (
+    REPORT_KEY,
+    gate_passes,
+    gate_status,
+    render_refs_section,
+    run_refs,
+    upsert_report_section,
+    write_clauses,
+    write_term_index,
+    write_unresolved,
+)
+from policycheck.ingest.segment import RULES_DIR, Clause
+from policycheck.ingest.segment_report import evaluate, render_report, segment_corpus
+from policycheck.retrieve.pipeline import retrieve
+
+REFS_GATE_PCT = 70.0
+CHUNK_REPORT_KEY = "S5-chunks"
 
 app = typer.Typer(
     name="policycheck",
@@ -10,32 +56,344 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+ingest_app = typer.Typer(
+    help="Fetch, clean, segment, and chunk policy documents.",
+    no_args_is_help=True,
+)
+app.add_typer(ingest_app, name="ingest")
+
+
+@ingest_app.command("fetch")
+def ingest_fetch() -> None:
+    """Verify local PDFs against data/manifest.csv and fetch missing ok entries."""
+    settings = load_settings()
+    raw_dir = settings.resolve_path(settings.paths.raw)
+    data_dir = raw_dir.parent
+    manifest_path = data_dir / "manifest.csv"
+
+    results = fetch_corpus(manifest_path=manifest_path, data_dir=data_dir, printer=typer.echo)
+    typer.echo(format_fetch_table(results))
+
+    ok_count = sum(1 for r in results if r.status == "OK")
+    missing_count = sum(1 for r in results if r.status == "MISSING")
+    mismatch_count = sum(1 for r in results if r.status == "SHA_MISMATCH")
+    typer.echo(f"\nSummary: {ok_count} OK, {missing_count} MISSING, {mismatch_count} SHA_MISMATCH")
+
+    mismatches = [r for r in results if r.status == "SHA_MISMATCH"]
+    if mismatches:
+        for item in mismatches:
+            typer.echo(f"ERROR: {item.message}", err=True)
+        raise typer.Exit(code=1)
+
+
+@ingest_app.command("clean")
+def ingest_clean() -> None:
+    """Extract and clean all available PDFs into data/processed/*.pages.jsonl."""
+    settings = load_settings()
+    raw_dir = settings.resolve_path(settings.paths.raw)
+    data_dir = raw_dir.parent
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    manifest_path = data_dir / "manifest.csv"
+
+    rows = load_manifest(manifest_path)
+    stats_list = []
+    for row in rows:
+        pdf_path = data_dir / row.file
+        if not pdf_path.is_file():
+            typer.echo(f"SKIP (missing): {row.policy_id} ({row.doc_type})")
+            continue
+
+        extracted = extract_pdf(
+            pdf_path=pdf_path,
+            policy_id=row.policy_id,
+            doc_type=row.doc_type,
+            manifest_uin=row.uin,
+        )
+        if extracted.uin_check.warning:
+            typer.echo(
+                f"WARNING [{row.policy_id} {row.doc_type}]: {extracted.uin_check.warning}",
+                err=True,
+            )
+
+        records, stats = clean_document(extracted)
+        out_path = processed_dir / f"{row.policy_id}__{row.doc_type}.pages.jsonl"
+        write_pages_jsonl(records, out_path)
+        stats_list.append(stats)
+
+        raw_pct = (100.0 * stats.chars_after / stats.chars_before_raw) if stats.chars_before_raw else 0.0
+        ws_pct = (100.0 * stats.chars_after / stats.chars_before_ws) if stats.chars_before_ws else 0.0
+        typer.echo(
+            f"CLEANED {row.policy_id}__{row.doc_type}: pages={stats.pages}, "
+            f"raw={stats.chars_before_raw}, ws={stats.chars_before_ws}, after={stats.chars_after} "
+            f"({raw_pct:.1f}% raw, {ws_pct:.1f}% ws), hf_removed={stats.removed_hf_total}, "
+            f"toc_dropped={stats.toc_pages_dropped}"
+        )
+
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    report_path = processed_dir / "cleaning_report.md"
+    report_path.write_text(render_cleaning_report(stats_list), encoding="utf-8")
+    typer.echo(f"Wrote {len(stats_list)} documents and {report_path}")
+
+
+@ingest_app.command("segment")
+def ingest_segment() -> None:
+    """Segment cleaned pages into clauses: data/processed/clauses.jsonl and segmentation_report.md."""
+    settings = load_settings()
+    raw_dir = settings.resolve_path(settings.paths.raw)
+    data_dir = raw_dir.parent
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    rows = load_manifest(data_dir / "manifest.csv")
+
+    docs, label = segment_corpus(rows, data_dir, processed_dir, RULES_DIR)
+    checks = evaluate(docs)
+    failed = [c for c in checks if not c.passed]
+    for doc in docs:
+        typer.echo(f"SEGMENTED {doc.policy_id} {doc.doc_type}: clauses={len(doc.clauses)}")
+    typer.echo(f"Wrote {sum(len(d.clauses) for d in docs)} clauses to {processed_dir / 'clauses.jsonl'}")
+    typer.echo(
+        "WARNING: this rewrites clauses.jsonl and segmentation_report.md without refs or the S5 section. "
+        "Re-run `policycheck ingest refs` and then `policycheck ingest chunk`.",
+        err=True,
+    )
+    note = (
+        f"**Failed checks ({len(failed)}):** "
+        + "; ".join(f"{c.doc}: {c.name} ({c.evidence})" for c in failed)
+        if failed
+        else "**All acceptance checks passed.**"
+    )
+    report = render_report(docs, checks, label, note)
+    (processed_dir / "segmentation_report.md").write_text(report, encoding="utf-8")
+    typer.echo(f"Wrote {processed_dir / 'segmentation_report.md'}")
+    for check in checks:
+        typer.echo(f"{'PASS' if check.passed else 'FAIL'} {check.doc}: {check.name}: {check.evidence}")
+
+
+@ingest_app.command("refs")
+def ingest_refs() -> None:
+    """Resolve cross-references and build the term index (S5).
+
+    The R1+R2 gate is checked per wording (>= 70%). When it passes, the refs are written into
+    data/processed/clauses.jsonl; when it fails, they go to clauses_refs.jsonl and the 15 first unresolved
+    wording examples are printed. term_index.jsonl, unresolved_refs.csv and the S5 report section are always written.
+    """
+    settings = load_settings()
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    clauses = [
+        Clause.model_validate_json(line)
+        for line in (processed_dir / "clauses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    clauses, terms, unresolved, stats = run_refs(clauses)
+    passed = gate_passes(stats, REFS_GATE_PCT)
+    failing, overall, _ = gate_status(stats, REFS_GATE_PCT)
+    clauses_path = processed_dir / ("clauses.jsonl" if passed else "clauses_refs.jsonl")
+    write_clauses(clauses, clauses_path)
+    if passed and (processed_dir / "clauses_refs.jsonl").exists():
+        (processed_dir / "clauses_refs.jsonl").unlink()
+    write_term_index(terms, processed_dir / "term_index.jsonl")
+    write_unresolved(unresolved, processed_dir / "unresolved_refs.csv")
+    upsert_report_section(
+        processed_dir / "segmentation_report.md",
+        REPORT_KEY,
+        render_refs_section(terms, unresolved, stats, REFS_GATE_PCT),
+    )
+    for policy in stats.policies():
+        _, total, pct = stats.pct(policy, "wording", ("R1", "R2"))
+        typer.echo(f"WORDING R1+R2 {policy}: {pct:.1f}% of {total}")
+    typer.echo(f"Wrote {clauses_path}, term_index.jsonl ({len(terms)}), unresolved_refs.csv ({len(unresolved)})")
+    typer.echo(f"Overall wording R1+R2: {overall:.1f}%")
+    if not passed:
+        typer.echo(f"GATE FAIL: per-wording failures {failing}; overall {overall:.1f}%")
+        typer.echo("First 15 unresolved wording R1/R2 examples (with 80 characters of context):")
+        by_id = {c.clause_id: c for c in clauses}
+        shown = [u for u in unresolved if u.doc_type == "wording" and u.ref_type in ("R1", "R2")][:15]
+        for u in shown:
+            text = by_id[u.clause_id].text
+            at = text.find(u.raw)
+            context = text[max(0, at - 30) : at + len(u.raw) + 50].replace("\n", " / ") if at >= 0 else ""
+            typer.echo(f"  {u.policy_id} | {u.raw!r} | {u.clause_id} | {u.reason} | ...{context}...")
+    else:
+        typer.echo("GATE PASS")
+
+
+@ingest_app.command("chunk")
+def ingest_chunk() -> None:
+    """Build embedding chunks (S5): data/processed/chunks.jsonl and the S5 chunk section of the report.
+    Reads clauses.jsonl; run `ingest refs` first so the refs are in place."""
+    settings = load_settings()
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    data_dir = settings.resolve_path(settings.paths.raw).parent
+    clauses = [
+        Clause.model_validate_json(line)
+        for line in (processed_dir / "clauses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    products: dict[str, str] = {}
+    for row in load_manifest(data_dir / "manifest.csv"):
+        products.setdefault(row.policy_id, row.product)
+    count = bge_token_counter()
+    chunks = build_chunks(clauses, products, count, settings.chunk.max_tokens)
+    write_chunks(chunks, processed_dir / "chunks.jsonl")
+    upsert_report_section(
+        processed_dir / "segmentation_report.md",
+        CHUNK_REPORT_KEY,
+        render_chunk_section(clauses, chunks, count),
+    )
+    typer.echo(f"Wrote {len(chunks)} chunks from {len(clauses)} clauses to {processed_dir / 'chunks.jsonl'}")
+
 
 @app.command()
-def ingest() -> None:
-    """Fetch, clean, segment, and chunk policy documents."""
-    typer.echo("not implemented")
+def index(
+    rebuild: bool = typer.Option(False, "--rebuild", help="Truncate and reload all index tables (embeds chunks)."),
+) -> None:
+    """Embed chunks and load corpus tables into Postgres (S7)."""
+    if not rebuild:
+        typer.echo("Nothing to do. Use `policycheck index --rebuild`.", err=True)
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    result = rebuild_index(settings)
+    typer.echo(f"Embedded chunks in {result.embed_seconds:.1f}s; index rebuilt in one transaction")
+    for table, count in result.counts.items():
+        note = f" (files: {result.expected[table]})" if table in result.expected else ""
+        typer.echo(f"{table}: {count}{note}")
+    mismatched = [t for t, n in result.counts.items() if t in result.expected and result.expected[t] != n]
+    if mismatched:
+        typer.echo(f"ERROR: row count mismatch for {', '.join(mismatched)}", err=True)
+        raise typer.Exit(code=1)
+
+
+class SetupChoice(str, Enum):
+    """Retrieval setups available in V1."""
+
+    a0 = "a0"
+    a = "a"
 
 
 @app.command()
-def index() -> None:
-    """Embed chunks and load corpus tables into Postgres."""
-    typer.echo("not implemented")
+def ask(
+    scenario: str = typer.Argument(..., help="The claim, in plain English."),
+    policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
+    setup: SetupChoice = typer.Option(..., "--setup", help="a0: raw scenario as query. a: LLM facets."),
+    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Stop after retrieval (no verdict call)."),
+) -> None:
+    """Answer a claim scenario against one policy (S8 retrieval, S9 verdict)."""
+    settings = load_settings()
+    conn = connect(settings.database_url)
+    register_vector(conn)
+    try:
+        if conn.execute("select 1 from policy where policy_id = %s", (policy,)).fetchone() is None:
+            typer.echo(f"ERROR: unknown policy_id {policy!r}", err=True)
+            raise typer.Exit(code=1)
+        result = retrieve(scenario, policy, setup.value, settings=settings, conn=conn)
+        top_ids = [item.clause_id for item in result.ranked]
+        if retrieval_only:
+            clauses = fetch_clauses(conn, top_ids[:TOP_SHOWN])
+            typer.echo(render_retrieval(result, clauses))
+            return
+        final_k = settings.retrieval.final_k
+        context_ids = top_ids[:final_k]
+        clauses = fetch_clauses(conn, top_ids)
+        context = [clauses[cid] for cid in context_ids if cid in clauses]
+        run = run_verdict(scenario, result.facts, context)
+        typer.echo(render_verdict(run, clauses, result.timings_ms))
+    finally:
+        conn.close()
 
 
-@app.command()
-def ask() -> None:
-    """Evaluate a single claim scenario against a policy."""
-    typer.echo("not implemented")
+eval_app = typer.Typer(
+    help="Evaluation harness: run a setup on a split (default), or `eval compare <run_id> ...`.",
+    invoke_without_command=True,
+)
+app.add_typer(eval_app, name="eval")
 
 
-@app.command()
-def eval() -> None:
-    """Run benchmark evaluation on a dataset split."""
-    typer.echo("not implemented")
+@eval_app.callback()
+def eval_run(
+    ctx: typer.Context,
+    setup: SetupChoice | None = typer.Option(None, "--setup", help="a0: raw scenario. a: LLM facets."),
+    split: str | None = typer.Option(None, "--split", help="dev or test."),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Only the first N selected cases."),
+    include_drafts: bool = typer.Option(False, "--include-drafts", help="Also run draft cases (no gold)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate and list the cases; no retrieval, no LLM."),
+    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Skip the verdict (no verdict LLM call)."),
+) -> None:
+    """Run one setup on one split: traces.jsonl and summary.md under results/<run_id>/."""
+    if ctx.invoked_subcommand is not None:
+        return
+    if setup is None or split is None:
+        typer.echo("ERROR: --setup and --split are required", err=True)
+        raise typer.Exit(code=2)
+    if split not in ("dev", "test"):
+        typer.echo(f"ERROR: --split must be dev or test, got {split!r}", err=True)
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    try:
+        result = run_eval(
+            setup.value,
+            split,
+            limit=limit,
+            include_drafts=include_drafts,
+            dry_run=dry_run,
+            retrieval_only=retrieval_only,
+            settings=settings,
+        )
+    except (CaseError, FileExistsError, ValueError) as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"run_id: {result.run_id}")
+    typer.echo(f"Wrote {len(result.traces)} trace(s) to {result.run_dir / 'traces.jsonl'}")
+    statuses: dict[str, int] = {}
+    for trace in result.traces:
+        statuses[trace.status] = statuses.get(trace.status, 0) + 1
+    typer.echo("Status: " + (", ".join(f"{k} {v}" for k, v in sorted(statuses.items())) or "no cases selected"))
+    if dry_run:
+        for trace in result.traces:
+            typer.echo(f"  {trace.case_id} | {trace.policy_id} | {trace.category} | draft={trace.gold.gold_verdict is None}")
+        typer.echo("Dry run: no retrieval, no LLM call, no summary.")
+    else:
+        typer.echo(f"Wrote {result.run_dir / 'summary.md'}")
+
+
+@eval_app.command("compare")
+def eval_compare(
+    run_ids: list[str] = typer.Argument(..., help="Run ids under results/ to compare side by side."),
+) -> None:
+    """Print the metrics of several runs side by side (recomputed from their saved traces)."""
+    settings = load_settings()
+    try:
+        typer.echo(compare_runs(run_ids, settings))
+    except FileNotFoundError as exc:
+        typer.echo(f"ERROR: no traces for run: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command(name="label-helper")
-def label_helper() -> None:
-    """Search clauses to assist manual gold-label creation."""
-    typer.echo("not implemented")
+def label_helper(
+    text: str | None = typer.Argument(None, help="Phrase to search for (used with --policy)."),
+    policy: str | None = typer.Option(None, "--policy", help="policy_id to search, e.g. hdfc-optima-secure."),
+    show: str | None = typer.Option(None, "--show", help="Print one full clause by clause_id."),
+) -> None:
+    """Candidate clauses for labelling: top 15 by dense search and top 15 by keyword match."""
+    settings = load_settings()
+    conn = connect(settings.database_url)
+    register_vector(conn)
+    try:
+        if show is not None:
+            clause = clause_by_id(conn, show)
+            if clause is None:
+                typer.echo(f"ERROR: unknown clause_id {show!r}", err=True)
+                raise typer.Exit(code=1)
+            typer.echo(format_full(clause))
+            return
+        if not policy or not text:
+            typer.echo('ERROR: give --policy <id> "<text>", or --show <clause_id>', err=True)
+            raise typer.Exit(code=2)
+        if conn.execute("select 1 from policy where policy_id = %s", (policy,)).fetchone() is None:
+            typer.echo(f"ERROR: unknown policy_id {policy!r}", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(format_listing("DENSE", dense_candidates(conn, text, policy, settings)))
+        typer.echo("")
+        typer.echo(format_listing(f"KEYWORD ({', '.join(keywords(text)) or 'no 4+ letter words'})",
+                                  keyword_candidates(conn, text, policy)))
+    finally:
+        conn.close()

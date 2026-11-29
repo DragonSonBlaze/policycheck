@@ -150,19 +150,23 @@ Input: the *.pages.jsonl files from S3. Output: data/processed/clauses.jsonl, on
   {clause_id, policy_id, doc_type, section_no, section_path, heading, text, page_start, page_end,
    clause_type, defines_term, refs_raw: [], refs_out: []}
 
-Clause markers (a new clause starts at a line beginning with one of these, checked in order):
-  M1 exclusion code:   r"^(.*?)(?:Code[\s-]*)?(Excl\s?\d{2})\b"  → section_no = "Excl01".."Excl18" (normalised, no space)
-  M2 lettered section: r"^([A-H](?:\.\d+){0,3})[\s.)\-–]+(\S.*)$"   e.g. "B.1 – Standard Definitions", "C.2.1 ..."
-  M3 numbered:         r"^(\d{1,2}(?:\.\d{1,2}){0,3})[.)]?\s+(\S.*)$"  e.g. "22. End Stage Liver Failure:", "4.2 ..."
+Clause markers: import them from src/policycheck/ingest/markers.py (created in S3-FIX; the same regexes C6 uses). Summary:
+  M1 exclusion code:   r"^(?:.*?)(?:Code[\s-]*)?(Excl\s?\d{2})\b"  → section_no = "Excl01".."Excl18" (normalised, no space)
+  M2 lettered section: r"^([A-H](?:\.\d+){1,3})[\s.)\-–]+\S" or r"^([A-H])[.)]\s+[A-Z]"   (a lone letter needs "." or ")"; "A hospital means" is NOT a marker)
+  M3 numbered:         r"^(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s+[A-Z(]" or r"^(\d{1,2})[.)]\s+[A-Z(\"']", with a negative lookahead for units (days|months|years|hours|lakhs?|crores?|%|consecutive)   ("36 months prior to…" is NOT a marker)
 Roman (i), (ii) and lettered (a), (b) sub-items NEVER start a new clause: they stay inside their parent clause.
 
 Hierarchy:
 - Keep a stack of open sections. A lettered section "C.2" closes "C.2.x" children. A numbered item that appears inside a lettered section (e.g. definition "22." inside "B.1") gets section_no = parent + "." + number ("B.1.22"), so IDs stay unique.
 - section_path = " > ".join of ancestor headings' section_nos.
-- clause_id = f"{policy_id}:{doc_type}:{section_no}". If a duplicate occurs, append "#2", "#3" and log it (duplicates above 2% of clauses fail the check).
+- clause_id = f"{policy_id}:{doc_type}:{section_no}"  (doc_type is 'wording' or 'cis', as in the manifest). If a duplicate occurs, append "#2", "#3" and log it (duplicates above 2% of clauses fail the check).
 - heading = text after the marker up to the first ":" or line end (max 120 chars); text = full clause body including the heading line.
 
 Per-insurer overrides: ingest/rules/<policy_id>.yaml may set {extra_markers: [...regex], disable_markers: [M3], section_aliases: {...}, skip_pages: [...]}. Start with an empty file per policy and add overrides only when a check below fails. Document every override with a comment explaining which text forced it.
+
+Cross-page joins: if page N's text does not end with '.', ':' or ';', join its last paragraph with the first paragraph of page N+1 (page_start=N, page_end=N+1) unless that paragraph starts with a marker.
+Wording tables: also run find_tables() on wording pages; emit each row as a clause with clause_type=table_row (section_no = f"{parent}.t{table}r{row}").
+Pages tagged "[Simpler version]" (ABHI): keep that text in a separate clause with clause_type=other and heading "Simpler version"; it is never a required gold citation.
 
 CIS documents: build one clause per table row (clause_type = cis_row, section_no = f"row{n}", heading = first cell, text = " | ".join(cells)). If no tables are found on a page, fall back to the text markers.
 
@@ -188,7 +192,7 @@ Write data/processed/segmentation_report.md with, per document:
 - REVIEW SAMPLE: for hdfc-optima-secure and bajaj-health-guard, 25 random clauses printed in full (id, path, type, page, text) so Manav can hand-check segmentation.
 
 Acceptance checks (per wording document):
-- Between 80 and 700 clauses.
+- Between 80 and 700 NON-table clauses (table_row and cis_row excluded; annexure tables can add hundreds of rows).
 - At least 15 of the 18 Excl codes detected (list the missing ones).
 - At least 25 definition clauses with defines_term set.
 - Less than 3% of clauses under 40 characters; no clause over 1500 bge tokens except cis_row.
@@ -214,6 +218,7 @@ REFS (stored now, used in V3)
   R4 defined terms: for each defines_term of the same policy (length >= 4, excluding stop terms like "Policy", "Company", "Insured", "We", "You"), a case-sensitive whole-word match in the clause text. Record type "term".
 - EXTERNAL filter: drop R1 matches followed within 40 chars by "of the Insurance Act", "Income Tax", "IRDAI", "Act," or "Act ". These are references to laws, not to clauses.
 - Resolution: look up a section_no in the same policy + doc_type; for R1, also try with each lettered parent prefix ("2.9" → "C.2.9"); R2 → "{policy}:pw:ExclNN"; R4 → the term_index entry. Never resolve to a different policy and never to self.
+- Resolution details (decided at S5 review): normalised lookup key (strip ".gN" and "#N", "B1" -> "B.1"); tie-break = same top-level letter as the referring clause > non-table > exclusion type for ExclNN > un-suffixed > longest; a container target resolves to its first 5 children; refs found in CIS clauses resolve against the same policy's WORDING (reported separately, not part of the gate).
 - Store refs_raw as [{type, raw, target or null}] and refs_out as the sorted unique resolved clause_ids. Write unresolved ones to data/processed/unresolved_refs.csv with a reason.
 - term_index.jsonl: {policy_id, term_norm (lowercase, hyphens/spaces collapsed), term, clause_id}.
 

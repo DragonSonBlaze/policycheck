@@ -1,0 +1,10 @@
+# S4 overrides for tata-medicare-premier (checked against data/processed/tata-medicare-premier__wording.pages.jsonl).
+# Sections are "Section 1 - General Definitions", "Section 2 - Benefits" ... Each restarts numbering,
+# so each becomes container S<n> and its items read S1.1, S2.B1 and so on.
+extra_markers:
+  - pattern: '^Section\s+(?P<no>\d+)\s*-'
+    kind: container
+    id_template: "S{no}"
+  # Benefit items are printed "B1. In-Patient Treatment" (not matched by the numbered marker M3).
+  - pattern: '^B(?P<no>\d+)\.\s'
+    kind: item

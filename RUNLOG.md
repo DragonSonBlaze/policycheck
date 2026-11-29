@@ -45,3 +45,639 @@ none
 
 ### QUESTIONS
 none
+
+## STEP S2: Manifest-driven fetch + verify
+
+### DONE
+- Implemented manifest verification and single-attempt fetching in `src/policycheck/ingest/fetch.py` (`ManifestRow`, `FetchResult`, `load_manifest`, `compute_sha256`, `download_file`, `verify_or_fetch_row`, `fetch_corpus`, `format_fetch_table`) and `src/policycheck/ingest/__init__.py`.
+- Updated `src/policycheck/cli.py` to convert `ingest` into a Typer sub-app with `policycheck ingest fetch`.
+- Added unit tests in `tests/test_fetch.py` (tampered-file `SHA_MISMATCH`, deferred/manual-download no-fetch behavior, valid download + SHA verify, failed download cleanup, manifest parsing) and updated `tests/test_cli.py`.
+
+### CHECKS
+- `uv run policycheck ingest fetch`: PASS — reported `9 OK, 2 MISSING, 0 SHA_MISMATCH` (`hdfc-optima-secure`, `abhi-activ-one-max` wording+cis, `tata-medicare-premier`, `bajaj-health-guard` wording+cis, `uiic-ihip`, `icici-elevate` wording+cis = OK; `niva-reassure2` wording+cis = MISSING (deferred)).
+- `uv run pytest -q`: PASS — `10 passed in 0.16s`, including `test_tampered_file_reported_as_sha_mismatch`.
+
+### NUMBERS
+- `9 OK`, `2 MISSING`, `0 SHA_MISMATCH` (`Summary: 9 OK, 2 MISSING, 0 SHA_MISMATCH`)
+- `10 passed in 0.16s`
+
+### SKIPPED/DEVIATIONS
+none
+
+### QUESTIONS
+none
+
+## STEP S3: Text extraction and cleaning [CHECKPOINT]
+
+### DONE
+- Implemented PyMuPDF extraction (`import pymupdf`, `get_text("text", sort=True)`, CIS `find_tables()`, UIN regex check) in `src/policycheck/ingest/extract.py`.
+- Implemented cleaning pipeline rules C1-C7 (`c1_normalize_unicode`, `c2_remove_repeated_headers_footers`, `c3_drop_page_numbers`, `c4_drop_toc`, `c5_fix_hyphenation`, `c6_unwrap_lines`, `c7_normalize_whitespace`), JSONL writer, and report renderer in `src/policycheck/ingest/clean.py`.
+- Added `policycheck ingest clean` command in `src/policycheck/cli.py`.
+- Added unit tests for C1-C7 (with change + must-NOT-change cases), UIN checking, and CIS table extraction in `tests/test_extract_clean.py`, and updated `tests/test_cli.py`.
+- Generated `data/processed/<policy_id>__<doc_type>.pages.jsonl` for all 9 available documents and `data/processed/cleaning_report.md` (with 3 random cleaned paragraphs per document).
+
+### CHECKS
+- `uv run policycheck ingest clean`: PASS — processed all 9 available documents (`hdfc-optima-secure` wording, `abhi-activ-one-max` wording+cis, `tata-medicare-premier` wording, `bajaj-health-guard` wording+cis, `uiic-ihip` wording, `icici-elevate` wording+cis); skipped 2 missing `niva-reassure2` docs; all 9 UIN checks OK.
+- Grep check on `data/processed/*.pages.jsonl`: PASS — `0` occurrences of `"ﬁ"`, `"ﬂ"`, `"| P a g e"`, and `"IRDA of India Registration"`.
+- Chars after cleaning between 80% and 100% of chars before: FAIL against raw `get_text("text", sort=True)` chars (`55.4%`–`81.6%`, because `sort=True` adds visual column space padding); PASS against whitespace-normalized before-chars (`87.1%`–`99.6%` across all 9 documents). Both columns are reported in `data/processed/cleaning_report.md`.
+- `uv run pytest -q`: PASS — `19 passed, 5 warnings in 0.40s` (C1-C7 unit tests + extract/CLI/fetch/config tests).
+
+### NUMBERS
+- `hdfc-optima-secure` wording (53p): raw=188929, ws=146733, after=129777 (68.7% raw, 88.4% ws), hf_removed=318
+- `abhi-activ-one-max` wording (56p): raw=339165, ws=250941, after=249977 (73.7% raw, 99.6% ws), hf_removed=47
+- `abhi-activ-one-max` cis (7p): raw=23317, ws=13206, after=12913 (55.4% raw, 97.8% ws), hf_removed=6
+- `tata-medicare-premier` wording (60p): raw=205360, ws=144271, after=130003 (63.3% raw, 90.1% ws), hf_removed=180
+- `bajaj-health-guard` wording (32p): raw=141483, ws=124313, after=115410 (81.6% raw, 92.8% ws), hf_removed=128
+- `bajaj-health-guard` cis (7p): raw=35675, ws=22494, after=20517 (57.5% raw, 91.2% ws), hf_removed=28
+- `uiic-ihip` wording (27p): raw=120061, ws=91901, after=85785 (71.5% raw, 93.3% ws), hf_removed=162
+- `icici-elevate` wording (97p): raw=282422, ws=231828, after=201841 (71.5% raw, 87.1% ws), hf_removed=291
+- `icici-elevate` cis (16p): raw=54993, ws=38507, after=34943 (63.5% raw, 90.7% ws), hf_removed=48
+- Grep counts: `'ﬁ': 0`, `'ﬂ': 0`, `'| P a g e': 0`, `'IRDA of India Registration': 0`
+- `19 passed, 5 warnings in 0.40s`
+
+### SKIPPED/DEVIATIONS
+- C6 sub-item regexes accept `.` in addition to `)` (`r"^\(?[ivxlc]+[.)](?:\s|$)"` and `r"^\(?[a-z][.)](?:\s|$)"`) so real policy sub-items like `a. ...; b. ...` and `i. ...` are not unwrapped onto the preceding line.
+- `cleaning_report.md` includes both `chars_before (raw)` and `chars_before (ws_norm)` so the `sort=True` space-padding effect is separated from content removal.
+
+### QUESTIONS
+- At S3 checkpoint review: `chars_after / chars_before_raw` is 55.4%–81.6% due to PyMuPDF `sort=True` column space padding (whereas `chars_after / chars_before_ws_norm` is 87.1%–99.6% for all 9 documents). Please confirm `data/processed/cleaning_report.md` looks good before proceeding to S4.
+
+## STEP S3-FIX: Cleaning defects from agent/REVIEW_S1_S3.md
+
+### DONE
+- F1: header/footer detection now uses block geometry (`ExtractedPage.edge_lines()` in `src/policycheck/ingest/extract.py`): blocks in the top 8% or bottom 10% of the page. Edge candidates are matched line by line, so multi-line footers are removed in full. Geometry is held in memory only (`layout` is `exclude=True`).
+- F2: `extract.py` detects two-column pages (`is_two_column`) and reads them column by column (`build_column_text`). Single-column pages use whole-block reading order (`build_block_text`). ABHI's right "Simpler version*" column is prefixed with a `[Simpler version]` line.
+- F3+F4: new `src/policycheck/ingest/markers.py` holds M1, M2, M3 (with unit lookahead), sub-item regexes, and `is_clause_marker` / `is_sub_item`. C6 imports them.
+- F5: C5 also joins capitalised continuations (`Pre-\nExisting` -> `Pre-Existing`), keeping the hyphen. New C8 `c8_fix_stray_space_after_prefix` runs after C7.
+- `DocumentCleanStats.two_column_pages` and a `two_column` column in `cleaning_report.md`.
+- New tests: `tests/test_markers.py` (20 tests: marker/non-marker cases, C5, C8, C2 geometry, column builder).
+- Regenerated `data/processed/*.pages.jsonl` and `cleaning_report.md` with `uv run policycheck ingest clean`.
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: 2 failed, 59 passed (was 10 failed, 31 passed). Remaining failures: `test_c2_removes_every_line_of_a_six_line_footer` and `test_two_column_pages_keep_each_block_contiguous` (see QUESTIONS).
+- Surviving boilerplate lines (reviewer corpus test): PASS.
+- Quantity-start lines: 1 (limit 5). The one is `30 Days Waiting Period (Code-Excl03):`, an exclusion heading that M1 treats as a clause start.
+- Hyphen artifacts (lowercase after prefix-): 0. `Pre- X` / `Non- X` artifacts: 0.
+- Interleaved blocks: 5, all of them footer blocks that C2 now removes on purpose.
+- `IRDA of India Registration`, `ﬁ`, `ﬂ`, `| P a g e`: 0 occurrences.
+- Excl codes and `%` survival: PASS.
+- Chars after / ws_norm 80%-100%: PASS for 7 of 9 documents. FAIL for icici-elevate wording (78.4%) and icici-elevate cis (77.6%). Cause: the 6-line ICICI footer is now removed in full (776 lines removed, up from 291).
+
+### NUMBERS
+- hdfc-optima-secure wording (53p): raw=148552, ws=146739, after=128707 (87.7% ws), hf_removed=318, two_column=none
+- abhi-activ-one-max wording (56p): raw=255881, ws=251072, after=247420 (98.5% ws), hf_removed=57, two_column=10-20,26,27 (13 pages; Simpler version on 15-20,26,27)
+- abhi-activ-one-max cis (7p): raw=13645, ws=13207, after=12785 (96.8% ws), hf_removed=25, two_column=none
+- tata-medicare-premier wording (60p): raw=152321, ws=144301, after=118316 (82.0% ws), hf_removed=360, two_column=31
+- bajaj-health-guard wording (32p): raw=125767, ws=124313, after=109227 (87.9% ws), hf_removed=192, two_column=none
+- bajaj-health-guard cis (7p): raw=22753, ws=22496, after=19237 (85.5% ws), hf_removed=42, two_column=none
+- uiic-ihip wording (27p): raw=93547, ws=91903, after=84671 (92.1% ws), hf_removed=189, two_column=none
+- icici-elevate wording (97p): raw=262108, ws=231830, after=181856 (78.4% ws), hf_removed=776, two_column=none
+- icici-elevate cis (16p): raw=44299, ws=38507, after=29897 (77.6% ws), hf_removed=144, two_column=none
+
+### SKIPPED/DEVIATIONS
+- C2 text-only fallback (no geometry) keeps a 3-line window, not 6. A 6-line window breaks the reviewer test `test_c2_keeps_repeated_line_that_only_appears_mid_page` and the existing agent test. Corpus C2 uses geometry, so the spec's F1 goal is met.
+- Two-column detection requires blocks of >= 12 words, not just any side-by-side blocks. Without that, short table cells on CIS and wording table pages were treated as columns.
+- Column-ordering (F2) applies only to pages detected as two-column. Other pages now use whole-block order instead of `sort=True` lines, so footer blocks stay intact.
+- Whitespace-only lines inside a PDF block are dropped. They were spacing artifacts that blocked C6 unwrapping.
+- C5 capitalised continuation always keeps the hyphen, including when the left fragment is not in the keep list.
+- Tata p31 (a wellness-rewards table) is flagged as two-column. Its labels and values are ordered column-wise, which is a minor loss of row pairing.
+- `test_c2_removes_every_line_of_a_six_line_footer` is not changed (see QUESTIONS).
+
+### QUESTIONS
+- Reviewer test `test_c2_removes_every_line_of_a_six_line_footer` cannot pass under the spec's normalisation. Its body line "Clause {i} body text ... page number {i}." normalises (digits stripped) to the same string on every page, so it is a repeated edge line. The existing `test_c2_repeated_headers_footers` requires that kind of line to be removed. Please decide: either the test should use distinct non-digit body text, or the body lines should sit outside the 3-line window. I have not edited it.
+- Reviewer test `test_two_column_pages_keep_each_block_contiguous` still reports 5 failures, all footer blocks that F1 now removes on purpose (ABHI p41/43/47/56 "Aditya Birla ... Product Name", UIIC p19 "United India ... Corporate Identity Number"). The test's limit is 3. Please confirm whether it should exclude boilerplate blocks.
+- The 80% floor fails for icici-elevate (78.4% and 77.6%) because the removed footer is about 19% of its text. Please decide whether to accept this.
+- Quantity-start test: `30 Days Waiting Period (Code-Excl03):` is counted because M1 (unchanged, per spec) matches any line containing `Excl NN`. S4 should check this when M1 is used on mid-line codes.
+
+## STEP S4: Clause segmentation and clause typing
+
+### DONE
+- `src/policycheck/ingest/segment.py`: `Clause` model; marker splitting with M1-M3 imported from `markers.py` (no new regex copies); sub-items never split; section stack for lettered containers; `section_path`; IDs `{policy}:{doc_type}:{section_no}` with `#2`, `#3` for repeats; cross-page joins (N2); wording tables via `find_tables()` as `table_row` (N1); CIS rows as `cis_row`; `[Simpler version]` as `other` (N2/ABHI); Ombudsman annexure pages as `other` (N4); rule-based `clause_type` in the given precedence; `defines_term`; oversize clauses split into `-partN`.
+- `src/policycheck/ingest/segment_report.py`: corpus driver, acceptance checks, `data/processed/segmentation_report.md`.
+- `src/policycheck/ingest/rules/<policy_id>.yaml` for all 7 manifest policies. Overrides only in hdfc-optima-secure, abhi-activ-one-max, tata-medicare-premier, bajaj-health-guard, icici-elevate (each commented). uiic-ihip and niva-reassure2 are comment-only (no override needed).
+- `policycheck ingest segment` in `src/policycheck/cli.py`.
+- `tests/test_segment.py`: 22 tests (M1-M3, sub-items, quantity lines, ID composition, duplicate and restart suffixes, cross-page join, type precedence, defines_term, table and CIS rows, simpler version, overrides, Ombudsman detection, YAML loading, token counter).
+- `data/processed/clauses.jsonl` (2795 clauses over 9 documents) and `data/processed/segmentation_report.md` (git-ignored).
+
+### CHECKS
+- `uv run pytest -q`: `83 passed, 5 warnings in 21.61s` (61 existing + 22 new). `tests/test_markers.py` and `tests/test_review_s1_s3.py` unchanged.
+- `uv run policycheck ingest segment`: 43 PASS / 2 FAIL (per-document checks, see segmentation_report.md "Acceptance checks").
+  - FAIL abhi-activ-one-max: 80-700 clauses. 869 clauses; 504 are table_row from Annexure III product-benefit tables (pp. 41-56) and benefit tables.
+  - FAIL icici-elevate: >= 25 definitions with defines_term. 10 definitions. The wording has about 13 explicit "X means" definitions (grep of the text).
+- Page order and non-empty text: PASS for all 9 documents. Excl01-18: 18/18 for 6 wordings; bajaj 17/18 (Excl09 not printed anywhere in the Bajaj text).
+
+### NUMBERS
+| document | clauses | definitions (term) | Excl found | % <40 chars | max tokens (non-table) | dup % |
+|---|---|---|---|---|---|---|
+| hdfc-optima-secure | 273 | 68 | 18/18 | 0.4 | 1396 | 0.4 |
+| abhi-activ-one-max | 869 | 79 | 18/18 | 0.2 | 1200 | 1.3 |
+| tata-medicare-premier | 214 | 35 | 18/18 | 1.9 | 1364 | 0.9 |
+| bajaj-health-guard | 581 | 64 | 17/18 (Excl09 absent) | 0.3 | 1200 | 0.0 |
+| uiic-ihip | 285 | 51 | 18/18 | 0.0 | 1337 | 0.4 |
+| icici-elevate | 435 | 10 | 18/18 | 0.2 | 1184 | 1.1 |
+- CIS: abhi 50 (cis_row 49), bajaj 54, icici 34. Token counts use the BAAI/bge-base-en-v1.5 tokenizer (not the fallback).
+- 32 clauses split as `-partN` (no marker for a long stretch).
+
+### SKIPPED/DEVIATIONS
+- Heading-only containers (e.g. "B.1 - Standard Definitions" followed directly by a marker) are context for their children, not clauses. Their heading is still in `section_path` and in the children's classification.
+- Definitions: spec's "`means` within first 150 chars" was too broad (it matched "We do not cover any expense which means"). Used colon form, inline `Term means` (max 6 words, capitalised term), and definitions sections. Documented in segment.py.
+- Numbering restarts: a bare or dotted number that does not go up inside the same parent starts a group, ID `P.gN.x`, instead of a `#2` suffix. Used because source numbering restarts (Bajaj specific definitions, Tata sections, HDFC "1.1"). `#N` still used for true repeats.
+- Table rows: the header row is not emitted as its own clause; every row carries `Under:` (enclosing heading and table title), `Columns:` and `Row:`. Table numbers are document-wide (`t7r3`).
+- Wording table content also appears in the prose (flattened) text, so it is indexed twice. Not de-duplicated.
+- One-line numbered entries under 40 chars (list items such as "3) Severe sleep apnoea") are appended to the clause above.
+- CIS pages that have tables emit only their table rows; prose on those pages is dropped (e.g. ABHI CIS p1 intro text). Text-only CIS pages use the markers.
+- Ombudsman detection is a heuristic (>= 2 "Insurance Ombudsman" plus >= 2 Tel/E-mail/Phone). It flags ABHI 44-45, HDFC 46-48, ICICI 88-92, Tata 54-56 and 58-59, UIIC 25-26. Table rows on those pages are skipped because their text is already kept as `other`.
+- ICICI quoted/"Term means" definitions use slug IDs (e.g. `room-rent`), not section numbers.
+
+### QUESTIONS
+- ABHI 869 clauses vs the 80-700 range: 504 of them are Annexure III product-benefit table rows (real limits/visit counts). Keep as rows, group per table, or accept the range change?
+- ICICI 10 definitions vs >= 25: the wording itself has about 13 explicit definitions. Is the 25 threshold wrong for this insurer, or should I look for definitions elsewhere?
+- Bajaj Excl09 is not in the wording text (its code list skips 09). Accept 17/18?
+
+## STEP S4-FIX: review fixes for S4
+
+### DONE
+- Size check (Q1): the 80-700 check now counts non-table clauses (table_row and cis_row excluded) for each wording. All 504 ABHI Annexure III table rows are kept. Check text and evidence changed in `segment_report.py`.
+- ICICI definitions (FIX 1): a quoted term that starts a definition ("Accident" or "Accidental" means, "Insured" / "Insured Person" means, with optional parenthetical) starts a new clause; defines_term = first quoted term. `DEFINITION_BREAK_RE` in `segment.py` breaks a joined line before such a term. `icici-elevate.yaml` updated. Test: `test_quoted_definitions_on_one_line_become_separate_clauses`.
+- Table text not twice (FIX 2): `ingest/tables.py` (new) holds table detection and headings. `extract.py` keeps the full page text (`text_clean`, unchanged so the reviewer's tests still hold) and adds `text_prose`, the same page with text blocks whose centre lies inside a kept table bbox removed. Segmentation reads `text_prose`. Test: `test_block_inside_table_box_is_dropped_from_prose`.
+- Table headings (FIX 3): `Under:` and `section_path` come from the nearest heading above the table on the same page, else the page's first heading, else the previous page's last heading (`pick_table_heading`). Test: `test_table_heading_nearest_above_then_fallbacks`.
+- Ombudsman table rows are kept as `other` (their text was removed from the prose, so skipping them would lose it).
+
+### CHECKS
+- `uv run policycheck ingest clean`: EXIT 0. `uv run policycheck ingest segment`: 45 PASS, 0 FAIL.
+- `uv run pytest -q -p no:warnings`: `87 passed in 18.99s`.
+
+### NUMBERS
+- Prose characters removed (text_clean minus text_prose): abhi 25358 (10.2%), bajaj 10004 (9.2%), hdfc 15533 (12.1%), icici 9018 (5.0%), tata 5732 (4.8%), uiic 12603 (14.9%).
+- ICICI: 78 definition clauses with defines_term; max "means" per definition clause = 2.
+
+| document | clauses | non-table | defs w/ term | Excl | %<40 | max tok (non-table) | dup % |
+|---|---|---|---|---|---|---|---|
+| hdfc-optima-secure | 286 | 131 | 68 | 18/18 | 0.3 | 1199 | 0.0 |
+| abhi-activ-one-max | 861 | 353 | 79 | 18/18 | 0.2 | 1193 | 1.3 |
+| tata-medicare-premier | 223 | 126 | 39 | 18/18 | 1.8 | 1364 | 0.9 |
+| bajaj-health-guard | 569 | 152 | 64 | 17/18 (Excl09 absent) | 0.4 | 801 | 0.0 |
+| uiic-ihip | 299 | 126 | 51 | 18/18 | 0.0 | 1241 | 0.0 |
+| icici-elevate | 521 | 265 | 78 | 18/18 | 0.2 | 1489 | 0.8 |
+
+### SKIPPED/DEVIATIONS
+- The coordinator's FIX 2 says to remove table text from the prose. I did this in a new field `text_prose` and left `text_clean` unchanged. Reason: the reviewer tests in `test_review_s1_s3.py` read `text_clean`; with the table text gone, the '%' survival test failed (46 -> 17) and the interleaved-blocks test rose to 7. Segmentation reads `text_prose`.
+- The heading rule can pick a page-level line (for example UIIC "Under: United India Insurance Company Limited > List III"). This follows the rule as specified; a better filter for page headers is open.
+
+### QUESTIONS
+- none
+
+## STEP S5 (incl. S4 follow-up Part 0): references, term index; chunking NOT built (gate)
+
+### DONE
+- Part 0 (Under: fix): C2 boilerplate detection is now `c2_boilerplate_lines` in `ingest/clean.py` (C2 uses it; behaviour unchanged). `ingest/tables.py` builds the boilerplate set from header/footer-zone lines of all pages and skips heading candidates that match it or contain UIN/CIN/IRDA(I) or "Insurance Company Limited" / "General Insurance Limited" (`is_table_heading_candidate`). HEADER_ZONE/FOOTER_ZONE moved to `clean.py`. Test: `tests/test_tables.py` (4 tests).
+- Part 1: `ingest/refs.py`: R1-R4, external-Act filter, same-policy/doc_type resolution, lettered-prefix retry, ExclNN, term matching (case-sensitive whole words, stop terms, length >= 4), refs_raw [{type, raw, target}], refs_out sorted unique, term_index, unresolved CSV with reason, S5 report section (marker-delimited, re-runnable).
+- `Clause.refs_raw` is now `list[RawRef]` (`ingest/segment.py`).
+- CLI: `policycheck ingest refs` (new). Outputs: `data/processed/clauses_refs.jsonl`, `term_index.jsonl` (379 entries), `unresolved_refs.csv` (180 rows), S5 section in `segmentation_report.md`. `clauses.jsonl` is NOT changed (gate open).
+- Tests: `tests/test_refs.py` (12 tests).
+- NOT done: `ingest/chunk.py`, `policycheck ingest chunk`, `tests/test_chunk.py`, `chunks.jsonl`. Stopped at the R1+R2 gate per the step rules.
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: `103 passed in 19.88s`.
+- Part 0 15% rule: NOT met mechanically. Boilerplate and identity headings are gone from the top values. Remaining values above 15% are headings the document prints above its tables (see NUMBERS); see QUESTIONS.
+- R1+R2 resolution per wording: BELOW the 70% gate (FAIL). wording 40/144 = 27.8% (R1 27/82, R2 13/62).
+- Cross-policy refs: 0 (`stats.cross_policy`). Self refs in refs_out: 0 (self matches are dropped and counted: 102).
+- External-Act filter: `tests/test_refs.py::test_external_act_reference_is_not_a_clause_ref` PASS. 5 matches dropped in the corpus.
+- "2.9" -> "C.2.9" prefix: PASS (test). Excl resolution: PASS (test). Term matching: PASS (test).
+- Chunk checks: not run (not built).
+
+### NUMBERS
+Part 0 top 3 `Under:` per wording (share of that document's table_row clauses; count):
+- hdfc-optima-secure (155 rows): "Disclaimer -E-Opinion for Critical Illness Services ... > Major Medical Illness" 16.1% (25); "Annexure B- Items for which Coverage is not available ... (Non-Medical Expenses)" 16.1% (25); "Contact details of Offices of Insurance Ombudsman" 12.9% (20).
+- abhi-activ-one-max (508): "LIST I" 7.1% (36); "D.1.2 Specified disease / procedure Waiting Period: (Code- Excl02)" 5.5% (28); "List of Major Illnesses as Applicable" 5.3% (27).
+- tata-medicare-premier (97): "1. Exclusions with waiting periods" 35.1% (34); "Rs. 3 Crore" 10.3% (10); "Annexure A" 7.2% (7).
+- bajaj-health-guard (417): "Annexure I-" 48.9% (204); "Annexure II" 24.7% (103); "List lll: ltems that are to be subsumed into Procedure Charges" 5.5% (23).
+- uiic-ihip (173): "List of Non-Medical Expenses under this Policy > List 1" 26.0% (45); "List III > List 1" 12.1% (21); "List III > List II" 10.4% (18).
+- icici-elevate (256): "List III - Items that are to be subsumed into Procedure Charges" 28.1% (72); "List I- Items for which coverage is not available in the Policy" 27.3% (70); "V" 7.8% (20).
+Removed: ABHI "Product Name: Activ One ..." (was 154), Bajaj "Bajaj General Insurance Limited ..." (was 234), TATA AIG and ICICI Lombard headers (were 34 and 33).
+
+Refs found (after dedupe per clause; resolved / unresolved):
+- wording R1 82 (27/55); R2 62 (13/49); R3 12 (1/11); R4 1875 (1875/0).
+- cis R1 19 (0/19); R2 45 (0/45); R3 1 (0/1).
+- Term refs (R4) in wording: 1875. refs_out total 1914 across 918 clauses with refs.
+
+Top unresolved raw strings: `Code- Excl02` 32; `Section C.1` 10; `Code- Excl01` 6; `section B1` 6; `Code- Excl06` 4.
+
+Unresolved causes (wording R1+R2, 104 rows): ambiguous because several clauses share a section number (Excl01/Excl02 `#2`/`#3` duplicates, mostly ABHI) 53; R1 target number not in the document as a clause 42; R1 target is a container heading with no body 9 (approximate split).
+Example: hdfc "2.9" -> only `A.g2.9` exists (S4 numbering-group ID); "B.1.1" does not exist (hdfc uses `B.g2.1`, `B.g2.2`).
+
+### SKIPPED/DEVIATIONS
+- Gate: R1+R2 = 27.8% < 70%. Per the step rules I did not loosen resolution. Stopped before chunking.
+- Output file: `clauses_refs.jsonl` (not `clauses.jsonl`) while the gate is open. The S4 corpus file is unchanged.
+- R3 has no resolution rule in the spec. Implemented: external filter, then match the named phrase (minus leading the/our/a/an) to a wording defined term of the same policy.
+- R4 applies to wording clauses only, because the term index is built from wording definitions.
+- Term normalisation: lowercase, runs of hyphens/spaces to one space ("Pre-Existing Disease" -> "pre existing disease").
+- Self-matches are not stored; they are counted in `dropped_self`. A bare number that matches the clause's own section plus another lettered section stays ambiguous (not self-dropped), so a few self-mentions show as unresolved (e.g. `Code- Excl02` in `Excl02`).
+- A rule I first added (prefer the clause's own letter among lettered candidates) was removed: it is not in the spec and it picked the clause itself.
+- `ingest segment` rewrites `clauses.jsonl` and `segmentation_report.md`. Re-run `ingest refs` after each segment run.
+- Part 0 15% rule: not mechanically met; values above 15% are printed headings (Annexure/List titles and one hdfc sub-heading), not boilerplate.
+
+### QUESTIONS
+1. Gate (R1+R2 27.8% < 70%). Which of these should be decided before I continue? (a) Ambiguous duplicates: for a code or section with several clauses, use the clause without a `#N` suffix (53 lookups, mostly ABHI). (b) Bare "2.9" to numbering-group IDs such as `A.g2.9` (hdfc). (c) R1 targets that are container headings with no body: unresolved, or resolve to the first child. (d) Is 70% still the right gate once these are classified? I did not implement any of them.
+2. Part 0: are these over-15% values genuine list headings? Annexure I- (bajaj), Annexure II (bajaj), List I (abhi), List III / List I (icici), List III > List 1 (uiic), 1. Exclusions with waiting periods (tata): I treat them as genuine. The hdfc "Disclaimer -E-Opinion ..." heading (16.1%) is a printed sentence heading; accept or filter?
+
+## STEP S5 (continued): gate re-run after review decisions; STOPPED at the gate
+
+### DONE
+- Part 0 extra rule (`ingest/tables.py`, `is_table_heading_candidate`): skip candidates with fewer than two words of 3+ letters, and currency/bare-number lines ("Rs. 3 Crore", "1,00,000"). Printed list/annexure titles (List, Annexure, Section, Part, Appendix, Schedule) are exempt from the word rule so "LIST I" stays. Tests in `tests/test_tables.py`.
+- `ingest/refs.py` rewritten per review decisions: normalised keys (`.gN` and `#N` stripped, `B1` -> `B.1`); tie-break chain (own letter, not table/CIS row, R2 exclusion type, un-suffixed id, longest text; self removed first); container targets (up to 5 children, document order, `target_type="container"`); CIS resolves against the same policy's wording; R3 via term index; R4 applied to wording and CIS text. `RawRef` gained `target_type` and `children` (`ingest/segment.py`).
+- CLI `ingest refs` now writes refs into `clauses.jsonl` only when the gate passes; on failure it writes `clauses_refs.jsonl`, prints the first 15 unresolved wording examples, and stops.
+- CLI `ingest segment` prints a WARNING on stderr to re-run `ingest refs` and `ingest chunk` (it still rewrites clauses.jsonl without refs; the warning is the documented choice).
+- `ingest chunk`, `chunk.py`, `tests/test_chunk.py`, `chunks.jsonl`: NOT built. Gate failed.
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: `104 passed in 9.81s`.
+- Gate (every wording >= 70% R1+R2): FAIL. hdfc-optima-secure 31.2% (5/16), tata-medicare-premier 31.0% (9/29), uiic-ihip 0.0% (0/1). abhi 93.3% (70/75), bajaj 100% (18/18), icici 100% (5/5). Overall wording 74.3% (107/144).
+- CIS -> wording (not gated): overall 93.8% (60/64); abhi 100% (15/15), bajaj 88.2% (30/34), icici 100% (15/15), hdfc and tata 0 CIS refs, uiic 0 CIS refs.
+- Cross-policy 0; self refs in refs_out 0; self-matches dropped 102; external-Act R1 dropped 5.
+
+### NUMBERS
+Part 0 top 3 Under: after the extra rule:
+- hdfc (155): "Disclaimer -E-Opinion ... Critical Illness ..." 16.1% (25); "Annexure B- Items for which Coverage is not available ..." 16.1% (25); "Contact details of Offices of Insurance Ombudsman" 12.9% (20).
+- abhi (508): "LIST I" 7.1% (36); "D.1.2 Specified disease / procedure Waiting Period: (Code- Excl02)" 5.5% (28); "List of Major Illnesses as Applicable" 5.3% (27).
+- tata (97): "1. Exclusions with waiting periods" 35.1% (34); "For the claim to be paid under this benefit, the expenses related to maternity ..." 12.4% (12); "Annexure A" 7.2% (7).
+- bajaj (417): "Annexure I-" 48.9% (204); "Annexure II" 24.7% (103); "List lll: ltems that are to be subsumed into Procedure Charges" 5.5% (23).
+- uiic (173): "List of Non-Medical Expenses under this Policy > List 1" 26.0% (45); "List III > List 1" 12.1% (21); "List III > List II" 10.4% (18).
+- icici (256): "List III - Items that are to be subsumed into Procedure Charges" 28.1% (72); "List I- Items for which coverage is not available in the Policy" 27.3% (70); "We shall pay up to the coverage amount of the Insured Person as specified below in" 10.9% (28).
+Top 5 unresolved raw strings: `section B1` 6; `Section 1` 4; `Section 56` 3; `Section B.1.1` 3; `Section B.1.8` 2.
+Tie-breaks applied by rule: 50.
+
+### SKIPPED/DEVIATIONS
+- Stopped at the gate per instruction. No chunks, no clauses.jsonl replacement. `clauses_refs.jsonl` holds the refs; `clauses.jsonl` has no refs (last segment run).
+- Cause of the hdfc and tata misses: the ".gN" strip maps the printed "2.9" (group 2, item 9 under A) to key `A.9`, which never matches `2.9` or `A.2.9`. hdfc's numbering-group clauses are `A.g2.9`, `B.g2.1`, etc. Keeping the group number in the key would be the natural fix; that is a decision for Manav, not applied.
+- Lettered-prefix ties (several letters, bare number) are resolved only by own-letter narrowing, then ambiguous. My reading of the spec; the full tie-break chain applies to same-key duplicates.
+- 50 tie-breaks used "longest text" or other rules, which are heuristic. Worth a spot check.
+- Part 0: the top 3 values for tata and icici now include body sentences ("For the claim to be paid..." 12.4%, "We shall pay up to..." 10.9%) that pass the word-count rule. They are not headings; a sentence-shape rule would be needed. Not added (not in the decision).
+- Part 0 15% rule still not met mechanically for bajaj, icici, tata, uiic, hdfc, abhi-LIST I (accepted printed headings and the hdfc Disclaimer path, per review).
+- `RawRef` gained `target_type` and `children` fields for containers.
+
+### QUESTIONS
+1. Gate: keep the `.gN` group number in the key (so `A.g2.9` matches the printed "2.9") and re-run, or stop here? uiic has one wording reference, so its 0% is noise; should a policy with fewer than N references be exempt from the per-wording gate?
+2. Should body sentences be excluded from Under: headings (a sentence-shape rule), or accepted?
+
+## STEP S5 (round 3): gate still FAILS; STOPPED before chunking run
+
+### DONE
+- Group keys (`refs.py`, `clause_keys`): every wording clause is indexed under its stripped key and, for "X.gN.M" ids, also "N.M" and "X.N.M". Tie-break chain unchanged. Test: `test_group_numbered_clause_answers_to_its_printed_number`.
+- Statute context (`refs.py`, `statute_context`): an R1 match is dropped (counted in `dropped_external`) when the 80 characters after or 30 before contain "Act", "Regulation", "Code of", "u/s", "Rules" or "Income Tax". The existing 40-character follower rule still applies. I matched "Act" and "Rules" as whole words and "Regulation" as a substring, and did not make "Act" case-insensitive (see questions). Test: `test_statute_words_within_80_after_or_30_before_mark_the_ref_external`.
+- Gate (`refs.py`, `gate_status`; `cli.py`): every wording with 10 or more R1+R2 refs must reach 70%, and the overall wording rate must reach 70%. Wordings under 10 refs count toward the overall rate only. The RUNLOG plan wording and the report text now say this.
+- Under: sentence-shape rule (`tables.py`): skip candidates with more than 14 words, or ending in "." with more than 8 words, or starting with We/You/For the/If/In case/The Company/This. Tests in `tests/test_tables.py`.
+- `ingest segment` warns on stderr to re-run `ingest refs` and `ingest chunk`.
+- `ingest chunk` command, `chunk.py`, and `tests/test_chunk.py` (6 tests) were written. They have NOT been run on the corpus: the gate failed, so no `chunks.jsonl` was produced.
+- `clauses.jsonl` was NOT replaced. The refs are in `clauses_refs.jsonl`. `clauses.jsonl` has no refs after the last segment run. `clauses_refs.jsonl` is not removed.
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: `107 passed` before the chunk tests were added; with `tests/test_chunk.py` the count is 113 (see the final run).
+- Gate: FAIL. Wordings with 10+ refs: hdfc-optima-secure 43.8% (7/16) and tata-medicare-premier 25.9% (7/27) are below 70%. abhi 93.3% (70/75), bajaj 100% (18/18), icici 100% (5/5). uiic has 0 refs after the statute filter.
+- Overall wording R1+R2: 75.9% (107/141). CIS -> wording (not gated): 93.8% (60/64). abhi 100% (15/15), bajaj 88.2% (30/34), icici 100% (15/15); hdfc, tata and uiic have 0 CIS refs.
+- External dropped (statute context and 40-character rule): 6.
+
+### NUMBERS
+Top 3 Under: per wording after the sentence-shape rule:
+- hdfc (155): "Disclaimer -E-Opinion for Critical Illness Services ..." 16.1% (25); "Annexure B- Items for which Coverage is not available ..." 16.1% (25); "Contact details of Offices of Insurance Ombudsman" 12.9% (20).
+- abhi (508): "LIST I" 7.1% (36); "D.1.2 Specified disease / procedure Waiting Period: (Code- Excl02)" 5.5% (28); "List of Major Illnesses as Applicable" 5.3% (27).
+- tata (97): "1. Exclusions with waiting periods" 35.1% (34); "Expenses incurred for following shall be excluded from the scope of this coverage" 16.5% (16); "B8. AYUSH Benefit" 12.4% (12).
+- bajaj (417): "Annexure I-" 48.9% (204); "Annexure II" 24.7% (103); "List lll: ltems that are to be subsumed into Procedure Charges" 5.5% (23).
+- uiic (173): "List of Non-Medical Expenses under this Policy > List 1" 26.0% (45); "List III > List 1" 12.1% (21); "List III > List II" 10.4% (18).
+- icici (256): "List III - Items that are to be subsumed into Procedure Charges" 28.1% (72); "List I- Items for which coverage is not available in the Policy" 27.3% (70); "18. Personal Accident" 10.9% (28).
+
+Fifteen unresolved wording examples with context are printed by `policycheck ingest refs` (hdfc 9, abhi 5, tata 1), including "Section B.1.1" and "Section D.1.1" (no clause carries that key; hdfc's group-2 clauses are "B.g2.1"/"B.g2.2", and "B.1.1." appears only in prose).
+
+Remaining "Section 1" and "Section 56" hits (not dropped, with 40 characters before and 80 after):
+- hdfc A.18 and abhi B.1.24: "...ctments specified under the Schedule of Section 56(1) of the said act or complies with all minimum criteria as under:" (lowercase "act" not matched).
+- tata S1.17: "...ctments specified under the Schedule of Section 56(1) and the said act Or complies with all minimum criteria..." (same).
+- tata S1: "Section 1 - General Definitions The terms defined below and at other junctures in the Pol..." (the policy's own section, keyed "S1").
+- tata S1.41: "...finitions other than as mentioned under Section 1 (i) above)..." (own section).
+- tata S2.6: "...entioned under the general definitions (Section 1) of this policy...." (own section).
+- tata S4.23: "...vided into three Zones {as mentioned in Section 1: ii. Specific Definitions. 8. Zone(s)}..." (own section).
+
+### SKIPPED/DEVIATIONS
+- Stopped at the gate per instruction. No chunks.jsonl; the chunk code and tests exist but were not run on the corpus.
+- The statute words are matched case-sensitively, so "the said act" passes. A case-insensitive match would drop the two Section 56 hits in hdfc/abhi and tata S1.17.
+- tata's own sections are keyed "S1", "S2", ...; a printed "Section 1" meaning S1 does not resolve. Not in the decisions.
+- uiic has no refs after the filter, so it is exempt under the <10 rule.
+
+### QUESTIONS
+1. Make the statute match case-insensitive for "act" (drops the "said act" hits)? Approve?
+2. Should "S1" count as section "1" for tata and other policies that number sections with an S prefix? That would add a key mapping.
+3. Gate: 43.8% (hdfc) and 25.9% (tata) are still below 70 after the group keys. Stop here, or accept the lower rate for chunking?
+
+## STEP S5 (round 4): gate FAILS on tata only; STOPPED before chunking
+
+### DONE
+- ROOT CAUSE 1 (HDFC): `extract.py` `reading_order` groups blocks into visual rows (3.0 pt tolerance), then left to right; used by both block and column text builders. C9 in `clean.py` (`c9_move_margin_numbers`, after C6): a trailing section number at a line end moves to the start of the next line when that line starts uppercase. Tests: `test_c9_moves_margin_number_from_line_end_to_next_heading`, `test_reading_order_groups_blocks_within_three_points_into_one_row`. Reviewer tests unchanged and passing.
+- ROOT CAUSE 2 (Tata): `refs.py` `clause_keys` also indexes a clause under the label opening its text (`^[A-Z]{1,2}\d{1,2}\.\s`, e.g. "B13." -> "B.13"); bare numbers also try the "S{n}" prefix. Tests: `test_text_label_alias_and_s_prefixed_sections_resolve`.
+- ROOT CAUSE 3 (statute): statute context match is case-insensitive and includes "said act". Test: `test_statute_match_is_case_insensitive_and_catches_said_act`.
+- `ingest chunk` / `chunk.py` / `tests/test_chunk.py` exist from round 3; NOT run (gate fails).
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: `117 passed`.
+- Pipeline re-run: `ingest clean` (exit 0), `ingest segment` (exit 0, 45 PASS), `ingest refs`.
+- Gate: FAIL. Per-wording (10+ refs): tata-medicare-premier 28.0% (7/25). hdfc-optima-secure 100% (15/15), bajaj-health-guard 100% (18/18), icici-elevate 100% (5/5), abhi-activ-one-max 94.5% (of 73). uiic-ihip has 0 refs (exempt). Overall wording 83.8%.
+
+### NUMBERS
+HDFC section B after the fix: 76 `B.*` clauses. First 12:
+- B.1 Base Coverage
+- B.1.1 Hospitalization Expenses
+- B.1.1.1 Other Expenses
+- B.1.2 Home Health Care
+- B.1.3 Domiciliary Hospitalization
+- B.1.4 AYUSH Treatment
+- B.1.5 Pre-Hospitalization Expenses
+- B.1.6 Post-Hospitalization Expenses
+- B.1.7 Organ Donor Expenses
+- B.1.8 Cumulative Bonus (CB)
+- B.2 Optional Covers
+- B.2.2 Daily Cash for Shared Room
+
+Top 3 Under: per wording after this run (unchanged this round): hdfc "Disclaimer -E-Opinion..." 16.1%, "Annexure B- Items..." 16.1%, "Contact details..." 12.9%; tata "1. Exclusions with waiting periods" 35.1%, "Expenses incurred for following shall be excluded..." 16.5%, "B8. AYUSH Benefit" 12.4%.
+
+Unresolved wording examples (15, printed by `ingest refs`): tata 'section B1' / 'section B13' / 'section B21' / 'section B32' (9), and 'Section 2' (ambiguous with B.2), abhi 'Section D.1.1' (2), 'Section D.1.6', 'Section C.7'.
+Cause (tata): B1..B31 benefit labels sit INLINE inside one large S2 clause ("Section 2 - Benefits B1. In-Patient Treatment ..."), so "B1" has no clause to resolve to. This is a segmentation gap upstream.
+
+### SKIPPED/DEVIATIONS
+- Stopped at the gate per instruction. No chunks.jsonl. `clauses.jsonl` has no refs (last segment run); refs are in `clauses_refs.jsonl`.
+- The reviewer tests were not edited.
+
+### QUESTIONS
+1. Tata: split the S2 benefits block at inline "B<n>." labels into their own clauses (a segmentation rule override in `rules/tata-medicare-premier.yaml`), then re-run? Approve?
+2. "Section 2" in tata is ambiguous between S2 and B.2 (both exist). Prefer S for tata, or keep it ambiguous?
+
+## STEP S5 (round 5): gate FAILS on tata only; STOPPED before chunking
+
+### DONE
+- M2b label marker added (`markers.py` `LABELLED_CLAUSE_RE = ^([A-H]\d{1,2})\.\s+[A-Z]`), wired into segmentation only (not into `is_clause_marker`, so cleaning is unchanged). Segment uses it with section_no = the label, nested under nothing (flat id "B2"). Tests: `tests/test_markers_label.py` (matches "B1. In-patient Treatment", "B13. Ambulance"; not "B12 hours", "A1 grade", "C3.5 mg").
+- Bare "Section N" resolves to "SN" first for policies with S-prefixed top-level ids (`refs.py`, `s_prefixed`). Generic, not Tata-only.
+- `ingest segment` already prints the WARNING to re-run `ingest refs` and `ingest chunk`.
+- Pytest: `119 passed`.
+
+### CHECKS
+- Clause counts before -> after (wording): abhi 924 -> 924; bajaj 587 -> 587; hdfc 322 -> 322; icici 523 -> 523; tata 237 -> 237; uiic 308 -> 308. CIS unchanged. No change anywhere, so the 2% stop rule is not triggered.
+- Why M2b changes nothing: `rules/tata-medicare-premier.yaml` already has an extra marker `^B(?P<no>\d+)\.\s`, which runs before M2b. Tata's B2..B9 are already clauses S2.2..S2.9 and B33 is S2.33.
+- Gate: FAIL. Tata 42.9% (9/21). abhi 94.5%, bajaj 100%, hdfc 100%, icici 100%, uiic 0 refs (exempt). Overall wording 87.9%.
+
+### NUMBERS
+Unresolved Tata refs (with context, from `ingest refs`):
+- S2.2, S2.3, S2.5, S2.9 "section B1": heading-line label, not a clause start. Context: "...admitted a claim under section B1 or B4 or B6 or B31 of this policy."
+- S2.7 "section B13": "...shall not be available for section B13 and B31 of this policy."
+- S2.9 "section B13 (Global cover for Planned Hospitalization)".
+- Excl06 "section B1", "section B21".
+- S2.g2.2 "section B32"; S5.5 "Section B10".
+Causes: B1 is printed inline on the "Section 2 - Benefits B1. In-Patient Treatment" heading line, so it is not a line start. B10 to B32 sit inside benefit tables, so they exist only as table rows, not as "B<n>." clauses. Abhi (3): "Section D.1.1", "Section D.1.6", "Section C.7".
+
+### SKIPPED/DEVIATIONS
+- Stopped at the gate per instruction. No chunks.jsonl. `clauses.jsonl` still has no refs (refs in `clauses_refs.jsonl`).
+- M2b is effectively inert on current corpus because of Tata's existing yaml rule; kept for generic use.
+
+### QUESTIONS
+1. Split the inline "B1." label off the S2 heading line (a rules override), and map table-row labels "B10".."B32" (table rows' first cell) as alias keys? Approve?
+2. Or accept Tata at 42.9% and move on (Tata's unresolved are 9 of 21)?
+
+## STEP S5 (final): refs gate PASS; chunks built
+
+### DONE
+- Inline-label split (`markers.py` `split_section_label`, used by `segment.py` `build_lines`): "Section N - Title B1. Heading" splits before the label, so B1 becomes its own clause. Test: `test_section_heading_followed_by_label_on_same_line_is_split` in `tests/test_markers_label.py`.
+- Table-row alias (`refs.py` `table_alias`): a table_row whose heading is a label ("B10", "B32") is an alias key, tried only when no prose clause has the key. Test: `test_table_label_alias_is_used_only_when_no_prose_clause_has_the_key`.
+- Segment -> refs re-run. refs wrote the final refs into `data/processed/clauses.jsonl` (gate pass); `clauses_refs.jsonl` is absent.
+- Chunking: `policycheck ingest chunk` wrote `data/processed/chunks.jsonl` (3152 chunks from 3041 clauses). Report section S5-chunks.
+- Known gaps written to `segmentation_report.md` under section S5-gaps.
+
+### CHECKS
+- `uv run pytest -q -p no:warnings`: `121 passed in 11.12s`.
+- Non-Tata clause counts unchanged from the pre-round-5 baseline (abhi 924, bajaj 587, hdfc 322, icici 523, uiic 308; CIS unchanged). Tata 237 -> 237.
+- Refs gate: PASS. Every wording with 10+ refs >= 70% (abhi 94.5%, bajaj 100%, hdfc 100%, icici 100%, tata 71.4%); overall wording 92.4%. uiic has 0 refs (exempt).
+- Chunk corpus check: every clause has >= 1 chunk (0 clauses with zero chunks); every chunk text starts with "product | section_path | heading\n" (0 failures); max body tokens 400; max total tokens (header + body) 448.
+
+### NUMBERS
+Per-wording R1+R2 (resolved / total): hdfc-optima-secure 15/15; bajaj-health-guard 18/18; icici-elevate 5/5; abhi-activ-one-max 69/73; tata-medicare-premier 15/21; uiic-ihip 0/0. Overall wording 122/132 = 92.4%.
+
+Chunks per policy (clauses / chunks / split clauses %):
+- abhi-activ-one-max: 974 / 1009 / 28 (2.9%)
+- bajaj-health-guard: 641 / 649 / 7 (1.1%)
+- hdfc-optima-secure: 322 / 334 / 8 (2.5%)
+- icici-elevate: 559 / 591 / 25 (4.5%)
+- tata-medicare-premier: 237 / 256 / 13 (5.5%)
+- uiic-ihip: 308 / 313 / 2 (0.6%)
+Total: 3041 clauses, 3152 chunks.
+
+### KNOWN GAPS (accepted)
+Still-unresolved wording R1/R2 (10):
+- abhi: "Section D.1.1" (D.1.waiting-period, Excl01#2); "Section D.1.6" (Excl06#2); "Section C.7" (C.9). Targets are not clauses in the corpus.
+- tata: "section B13" (S2.7, S2.9); "section B21" (Excl06); "section B32" (S2.g2.2, S5.6); "Section B10" (S5.5); "Section B32" (S5.6). Labels sit inside benefit tables and the S2 benefit list.
+All 24 unresolved rows (all types) are in `data/processed/unresolved_refs.csv`.
+
+### SKIPPED/DEVIATIONS
+- Chunk ord starts at 0; chunk_id = "{clause_id}::{ord}".
+- `chunk.py` counts body tokens with add_special_tokens=False. The 400 limit applies to the body; the header is added on top.
+- Clause ids for label clauses are flat ("B2") under the S2 container; the section_path keeps the parent.
+- `ingest segment` prints a reminder to re-run refs and chunk on stderr; it does not run them itself.
+
+## STEP S6: LLM client with cache
+
+### DONE
+- `src/policycheck/llm/client.py`: `call_structured(role, system, user, schema, max_tokens=4000) -> (parsed, CallMeta)`, `CallMeta`, `LLMRefusal`, `LLMTruncated`, `estimate_cost(meta, settings=None)`. Model and effort come from config.yaml. Sends `messages.parse(..., output_format=schema)` with an ephemeral cache_control system block; `output_config={"effort": ...}` only when an effort is set. Never sends temperature/top_p/top_k. Refusal and max_tokens are checked before `parsed_output` is read. Retries once on RateLimitError (after 5s) or APIConnectionError.
+- `src/policycheck/llm/cache.py`: `cache_key` (sha256 of canonical JSON of model, effort, system, user, schema JSON), entries at `<llm_cache>/<2 chars>/<hash>.json` as `{request_hash, parsed_json, meta}`, usage log append.
+- `src/policycheck/llm/__init__.py`: re-exports.
+- `config.yaml`: `prices_per_mtok` table. `src/policycheck/config.py`: `PriceConfig` and `Settings.prices_per_mtok`.
+- `pyproject.toml`: `live` marker registered; `addopts = "-m 'not live'"`.
+- `tests/test_llm_client.py`: 15 mocked tests plus 1 `@pytest.mark.live` smoke test (facets model, 1-field schema).
+
+### CHECKS
+- `uv run pytest -q -p no:warnings tests/test_llm_client.py`: `15 passed, 1 deselected` (the live test is deselected by default).
+- Full suite (`uv run pytest -q -p no:warnings`) passed 136 when run earlier. A later run showed 135 passed and 1 failure in `tests/test_cli.py::test_cli_placeholders_print_not_implemented`. That file belongs to the parallel CLI work, not S6.
+- `uv run pytest -m live`: the live test fails with "Could not resolve authentication method" because no ANTHROPIC_API_KEY or `ant auth login` profile exists in this session. It needs a manual run by Manav.
+- `anthropic` SDK version 2.14.0; `messages.parse` present.
+
+### NUMBERS
+- anthropic 2.14.0; 15 mocked tests passing.
+
+### SKIPPED/DEVIATIONS
+- Tests import `httpx2` (anthropic 2.14 is built on it, and it is a transitive dependency). `httpx` is not installed. No dependency added.
+- Cache hits report zero input/output/cache-read tokens in CallMeta (no API spend), with `cached_locally=True`.
+- Cache-write tokens are not tracked (CallMeta has no field for them), so estimate_cost slightly underestimates. Cache-read tokens are billed at the full input rate, which overestimates them.
+- `call_structured` takes no settings argument; it calls `load_settings()` per call, so POLICYCHECK_NO_CACHE is read each time.
+- The cache key is the sha256 of a canonical JSON dump of the payload (not raw concatenation), to avoid collisions between fields.
+- A usage line is written for refused and truncated calls too, since they cost tokens.
+- `results/llm_usage.jsonl` is written under `results/` directly, so it is not covered by the `results/*/` ignore rule. Check `.gitignore` before committing.
+
+### QUESTIONS
+none
+
+## STEP S7: Index into pgvector
+
+STEP: S7
+DONE:
+- `src/policycheck/index/schema.sql`: tables policy, clause, chunk (vector(768)), term_index, unresolved_ref, `create extension if not exists vector`, idempotent. No ivfflat/hnsw (SQL comment explains why).
+- `src/policycheck/index/db.py`: connect, apply_schema (runs schema.sql, registers pgvector), count_rows.
+- `src/policycheck/index/embed.py`: BAAI/bge-base-en-v1.5 on mps if available else cpu; normalize_embeddings=True; batch 32; passages without prefix; `embed_query()` adds config.embedding.query_prefix.
+- `src/policycheck/index/load.py`: read_corpus, select_policies (manifest status starts with "ok", one row per policy_id, wording row preferred), load_corpus (truncate + inserts, no commit), rebuild (one transaction, returns counts).
+- `src/policycheck/cli.py`: `policycheck index --rebuild` (without the flag: usage hint, exit 2; row-count mismatch vs files: exit 1).
+- `tests/test_index.py`: prefix-only-on-queries test (mocked SentenceTransformer), device choice test, manifest selection test, `@pytest.mark.db` cosine-order test in a temporary schema (rolled back).
+- `tests/test_cli.py`: `index` moved from "not implemented" to the real command tests.
+- `pyproject.toml`: "db" marker added to the existing markers list (live marker and addopts kept).
+
+CHECKS:
+- `uv run policycheck index --rebuild` (run 1): policy 6, clause 3041, chunk 3152, term_index 420, unresolved_ref 24. All match files. PASS
+- Run 2 (same command): identical counts. PASS. Direct SQL count also matches (6 / 3041 / 3152 / 420 / 24).
+- Smoke test, embed_query("room rent limit per day") within hdfc-optima-secure, top-5 by cosine (reported, not asserted):
+  1. hdfc-optima-secure:wording:A.41 | definition | 0.6601 | "Def. 41. Room Rent means the amount charged by a Hospital..."
+  2. hdfc-optima-secure:wording:D.t20r3 | table_row | 0.6500 | "Under: Key to read above table..."
+  3. hdfc-optima-secure:wording:B.2.2 | benefit | 0.6218 | "2.2 Daily Cash for Shared Room..."
+  4. hdfc-optima-secure:wording:B.1.1.1 | benefit | 0.5836 | "1.1.1 Other Expenses..."
+  5. hdfc-optima-secure:wording:B.1.6.t4r1 | table_row | 0.5834 | "Under: For Individual Policies, the below mentioned limits..."
+- `uv run pytest -q -p no:warnings`: 142 passed, 1 deselected (live). The db test ran against docker (not skipped). PASS
+
+NUMBERS:
+- Embed time for 3152 chunks: 44.1 s (run 1), 55.8 s (run 2), on mps.
+- Query embed: 94 ms (warm model).
+- Row counts: policy 6, clause 3041, chunk 3152, term_index 420, unresolved_ref 24.
+
+SKIPPED/DEVIATIONS:
+- Smoke test printed top-5 (as asked in this step). The V1 plan text says top-3 with a clause_type filter; the top-5 contains table_row, which is outside that filter. Reported, not asserted.
+- policy table has no doc_version column (the manifest has no such field). source_url and sha256 come from the wording row.
+- term_index also stores the surface `term`; unresolved_ref also stores policy_id, doc_type and ref_type. These columns come from the existing jsonl/csv files. chunk has no policy_id (joined via clause, as ARCHITECTURE.md specifies).
+- The DB test uses DEFAULT_DATABASE_URL: tests/test_config.py loads .env into os.environ, which leaked a different DATABASE_URL into the full run and made the test skip.
+- cli.py changed on disk during this step (another agent). My edits were verified present after the change.
+- `llm/`, `ingest/`, `data/`, `docs/`, `agent/` untouched. No new dependencies. Nothing committed.
+
+QUESTIONS: none
+
+## STEP S8: Facets + dense retrieval + merge (setups a0 and a)
+
+STEP: S8
+DONE:
+- `src/policycheck/llm/prompts/facets.md`: facets system prompt (all rules from the plan kept).
+- `src/policycheck/llm/prompt_files.py`: `load_prompt(name)` reads llm/prompts/<name>.md.
+- `src/policycheck/retrieve/facets.py`: `Facts`, `Facet`, `FacetType`, `FacetOutput` schemas; `extract_facets(scenario)` calls `call_structured("facets", ...)`.
+- `src/policycheck/retrieve/dense.py`: `DENSE_SQL` (plan SQL, cosine via `<=>`, filtered by policy_id, limit pool_k); `dedupe_to_clauses` (best chunk score per clause); `search_dense`.
+- `src/policycheck/retrieve/merge.py`: `round_robin_merge` (skips taken clauses, stops at pool_k); `FacetHit` provenance (facet query + rank inside that facet's full list) on every `RankedClause`.
+- `src/policycheck/retrieve/pipeline.py`: `retrieve(scenario, policy_id, setup, settings, conn, embed_model)`; `RetrievalResult` with setup, facts, facets, ranked, per_facet, timings_ms, llm_meta. a0 = raw scenario, no LLM. a = facets, embed_query per facet, search per facet, merge.
+- `src/policycheck/retrieve/__init__.py`.
+- `tests/test_retrieve.py`: 3-facet round-robin with overlaps, provenance, pool_k cut, clause dedupe, facets parse, unknown facet_type rejected, a0 zero LLM calls, setup a per-facet search, max_facets truncation, unknown setup rejected; `db` cosine test restricted to one policy; two `live` tests (a0, a) on the knee scenario.
+
+CHECKS:
+- `uv run policycheck ask --policy hdfc-optima-secure --setup a0 --retrieval-only "..."`: PASS, prints setup, timings, facts none, top-10 (output below).
+- `uv run pytest -q -p no:warnings tests/test_retrieve.py`: passes (db test ran, not skipped). PASS
+- Round-robin hand example (F1=A,B,C,D; F2=B,E,A; F3=C,F; pool_k=6) gives A,B,C,E,F,D. PASS
+
+NUMBERS:
+- a0 retrieval, hdfc-optima-secure, knee scenario: embed 2985.3 ms (includes first-call model load), search 20.6 ms, merge 0.1 ms, total 3006.0 ms.
+- Top-10 clause ids (merged, a0):
+  1. hdfc-optima-secure:wording:B.1.6.t4r1 | p.28 | Limit of Cover
+  2. hdfc-optima-secure:wording:B.2.7 | pp.18-19 | Aggregate Deductible
+  3. hdfc-optima-secure:wording:B.2.2 | p.15 | Daily Cash for Shared Room
+  4. hdfc-optima-secure:wording:B.g2.2 | p.24 | Accommodation Expenses
+  5. hdfc-optima-secure:wording:B.1.6.t5r1 | p.28 | Limit of Cover
+  6. hdfc-optima-secure:wording:D.g3.1.7 | pp.43-52 | List of documents required for a Claim
+  7. hdfc-optima-secure:wording:D.t20r16 | p.51 | Sum Insured
+  8. hdfc-optima-secure:wording:D.t19r1 | p.50 | All figures in ₹
+  9. hdfc-optima-secure:wording:B.2.8 | pp.19-22 | E-Opinion for Critical Illness
+  10. hdfc-optima-secure:wording:B.1.1.1 | pp.11-12 | Other Expenses
+
+SKIPPED/DEVIATIONS:
+- Setup a was NOT run live (no API key). Its facets path is covered by mocked tests only.
+- FacetOutput.facets has no min/max length in the JSON schema. The pipeline keeps at most config.retrieval.max_facets and raises ValueError when the model returns zero facets.
+- `per_facet` is a dict keyed by query text, so two identical facet queries would collapse into one entry.
+- Headings come from clause.heading in the DB. Some headings carry body text (for example "Aggregate Deductible The Insured Person shall ..."). Printed as stored. Cleaning them belongs to ingest/, which this step does not touch.
+
+QUESTIONS: none
+
+## STEP S9: Minimal verdict (+ ask CLI)
+
+STEP: S9
+DONE:
+- `src/policycheck/llm/prompts/verdict.md`: verdict system prompt (all rules from the plan kept).
+- `src/policycheck/answer/verdict.py`: `Finding`, `Params`, `VerdictOutput`, `VerdictRun`; `clause_block`, `build_verdict_user_prompt`, `drop_unsupported_findings`, `run_verdict` (role "verdict").
+- `src/policycheck/answer/context.py`: `ClauseRow`, `fetch_clauses` (clause.text from the DB, never chunks).
+- `src/policycheck/answer/render.py`: plain-text output for retrieval-only and for the verdict.
+- `src/policycheck/answer/__init__.py`.
+- `src/policycheck/cli.py`: `policycheck ask <scenario> --policy <id> --setup {a0,a} [--retrieval-only]`. Replaces the placeholder. Checks the policy exists (exit 1 if not).
+- `tests/test_verdict.py`: hallucinated clause id dropped and counted; drop helper; prompt has exactly final_k `<clause>` blocks with exact clause text and no headings; prompt builder without facts; verdict and facets prompt rule checks.
+- `tests/test_cli.py`: `ask` removed from the placeholder test; new tests for `ask --help` and an invalid `--setup`.
+
+CHECKS:
+- `uv run pytest -q -p no:warnings tests/test_verdict.py tests/test_cli.py`: passes. PASS
+- `uv run pytest -q -p no:warnings`: `162 passed, 3 deselected`. PASS
+- Live verdict run: NOT run (no API key). Manav runs it (see report).
+
+NUMBERS:
+- Full suite: 162 passed, 3 deselected (live).
+
+SKIPPED/DEVIATIONS:
+- Setup a0 verdict has no facts JSON. The user message says "not available (setup a0)" and includes the raw scenario.
+- Verdict context = the first final_k (config: 5) merged clauses, in merged rank order.
+- Post-check only drops findings. The verdict itself is not changed when every finding is dropped (V3 abstention).
+- Part A: `estimate_cost` now bills cache-read tokens at 10% of the input price (`CACHE_READ_PRICE_FRACTION`); test added. `results/llm_usage.jsonl` added to .gitignore.
+
+QUESTIONS: none
+
+## STEP Part A (before S10): heading cut at body sentence starters
+
+STEP: S4 fix (Part A)
+DONE:
+- `src/policycheck/ingest/segment.py`: `_heading_display(rest)` gives the stored `Clause.heading`. Without a ":" in the first 120 characters, it is cut before the first word in SENTENCE_STARTERS (The|We|Our|You|Your|In|If|This|Any|All|Such|It|Where|When|Subject|Expenses, whole word, case-sensitive) that follows at least 2 heading words. `_heading_of` (raw heading) still drives clause_type, defines_term and section context, so those do not change. `text` keeps the full body.
+- Definition headings containing the word "means" are not cut (see deviations).
+- `tests/test_segment.py`: cut rules, the "means" exception, raw-vs-stored heading, full text kept.
+- Re-run: `ingest segment`, `ingest refs`, `ingest chunk`, `index --rebuild` (all exit 0).
+
+CHECKS:
+- `uv run pytest -q -p no:warnings tests/test_segment.py`: 30 passed. PASS
+- `uv run policycheck ingest refs`: "Overall wording R1+R2: 92.4%", "GATE PASS". PASS (gate 70%)
+- `uv run policycheck index --rebuild`: policy 6, clause 3041, chunk 3152, term_index 420, unresolved_ref 24. PASS
+
+NUMBERS:
+- Stored heading changed for 179 of 3041 clauses (all 179 non-table; before the "means" exception it was 192).
+- clause_type changed: 0. defines_term changed: 0. clause text changed: 0. Clause IDs: unchanged (3041).
+- Non-table headings that still contain a starter after 2 words: 33 (colon-terminated headings, and "means" definitions, both left alone by design).
+- Examples (before -> after):
+  - hdfc-optima-secure:wording:A.1.1: "Standard Definitions The terms defined below and at other junctures ..." -> "Standard Definitions"
+  - hdfc-optima-secure:wording:D.1.13: "Premium Payment in Instalments If the Insured Person has opted ..." -> "Premium Payment in Instalments"
+  - hdfc-optima-secure:wording:B.1.1: "Hospitalization Expenses The Company shall indemnify Medical Expenses ..." -> "Hospitalization Expenses"
+  - hdfc-optima-secure:wording:D.g3.1.2: "Procedure for Cashless Claims In India" -> "Procedure for Cashless Claims"
+  - hdfc-optima-secure:wording:A.36: "Pre-hospitalization Medical Expenses means Medical Expenses incurred ..." -> unchanged (definition, see deviations)
+
+SKIPPED/DEVIATIONS:
+- "Expenses" as a starter would have cut 29 defined terms ("Pre-hospitalization Medical Expenses means ..." became "Pre-hospitalization Medical"). Headings that contain the word "means" are therefore not cut. This is a deviation from the literal rule.
+- The stored heading is cut but the rules use the raw heading. Without this, 23 clause_types (benefit -> other, e.g. "In-Patient Treatment") and 3 defines_term values changed as a side effect. Now they do not change.
+- Known false cut kept by the literal rule: "In" in "Procedure for Cashless Claims In India" is cut.
+
+QUESTIONS: none
+
+## STEP S10: Evaluation harness + labelling helper
+
+STEP: S10
+DONE:
+- `src/policycheck/eval/cases.py`: `Case` (pydantic), `load_cases`, `known_clause_ids`, `validate_case`, `validate_cases`. Rejects unknown clause ids (checked against the clause table), clause ids of another policy, non-draft cases whose labelled_by is not "manav" or that lack gold_verdict, drafts with any gold field filled, duplicate case_ids.
+- `data/cases/cases.jsonl`: 3 draft examples (draft true, gold fields empty, labelled_by null). Scenario text only.
+- `src/policycheck/eval/labelhelper.py` + `policycheck label-helper`: dense top 15 (same query path as retrieval) and keyword top 15 (ILIKE on each 4+ letter word, ranked by number of matching words); `--show <clause_id>` prints one clause.
+- `src/policycheck/eval/trace.py`: `CaseTrace`, `RankEntry`, `LlmCall`, `GoldLabel`.
+- `src/policycheck/eval/runner.py` + `policycheck eval --setup a0|a --split dev [--limit] [--include-drafts] [--dry-run] [--retrieval-only]`; `policycheck eval compare <run_id> ...`. Writes results/<run_id>/traces.jsonl (rank log per gold clause: per-facet rank, merged rank, in final context) and summary.md.
+- `src/policycheck/eval/metrics.py`: recall@5/10/30, hit@5, verdict accuracy + confusion, citation precision/recall, unsupported answer (part 1, part 2, combined), latency p50/p95 per stage, tokens and estimated cost via `estimate_cost`.
+- `src/policycheck/eval/report.py`: summary.md (metric table, per category, confusion matrix, 5 worst cases with rank logs) and the compare table.
+- `src/policycheck/cli.py`: `eval` is now a command group (run options + `compare`); `label-helper` implemented. Placeholder tests in `tests/test_cli.py` replaced.
+- Tests: `tests/test_eval_metrics.py`, `test_eval_cases.py`, `test_eval_runner.py`, `test_eval_report.py`, `test_label_helper.py`.
+
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 216 passed, 3 deselected (live). PASS
+- `uv run policycheck eval --setup a0 --split dev --include-drafts --dry-run`: run_id 20261129-2133_a0_dev_b3fc63e, 3 traces, status dry_run 3, no summary. PASS
+- No live LLM call anywhere: the Anthropic client constructor is replaced by a failing stub in every eval test; setup a is tested with facets and verdict `call_structured` mocked. PASS
+- Runner with a tiny fake labelled case in a tmp file, `--retrieval-only` on a0: recall checked against a direct `search_dense` query. PASS
+
+NUMBERS:
+- label-helper and dry-run outputs are shown in the report; no evaluation metrics yet (no labelled cases).
+
+SKIPPED/DEVIATIONS:
+- `--dry-run` makes no retrieval call and no LLM call; it validates the cases, selects them and writes traces with status "dry_run". It does not write summary.md.
+- Metrics conventions (not fixed by the plan): cases with empty gold are left out of recall, hit@5 and citation recall averages; verdict accuracy and unsupported rates use cases that have a verdict; errored cases and drafts are left out; a combined unsupported rate is (cases flagged by part 1 or part 2) / scored cases.
+- Latency: nearest-rank percentiles. The facets stage is counted only for setup a.
+- run_id uses the HEAD short SHA only; uncommitted changes are not shown in it. A run folder is never overwritten (FileExistsError).
+- Keyword search uses the literal rule (every 4+ letter word); there is no stop-word list, so common words such as "with" or "that" match widely. Ranking by match count limits the effect.
+- Validator also requires a clause id to belong to the case's own policy (not only to exist).
+- Setup a was not run live (no API key); its path is covered by mocked tests.
+
+QUESTIONS: none

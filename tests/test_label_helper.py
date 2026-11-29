@@ -1,0 +1,83 @@
+"""S10 label helper tests: keyword words, keyword ranking and dense top list against the real DB, formatting."""
+
+from __future__ import annotations
+
+import psycopg
+import pytest
+from pgvector.psycopg import register_vector
+
+from policycheck.config import DEFAULT_DATABASE_URL, load_settings
+from policycheck.eval.labelhelper import (
+    Candidate,
+    clause_by_id,
+    dense_candidates,
+    format_candidate,
+    format_full,
+    format_listing,
+    keyword_candidates,
+    keywords,
+)
+from policycheck.index.db import connect
+
+POLICY = "hdfc-optima-secure"
+PHRASE = "knee replacement waiting period"
+
+
+@pytest.fixture
+def db() -> psycopg.Connection:
+    try:
+        conn = connect(DEFAULT_DATABASE_URL)
+    except psycopg.OperationalError as exc:  # pragma: no cover - depends on the local container
+        pytest.skip(f"Postgres not reachable: {exc}")
+    register_vector(conn)
+    yield conn
+    conn.close()
+
+
+def test_keywords_keep_words_of_four_or_more_letters_once() -> None:
+    assert keywords("Knee replacement, in 2 years: knee waiting-period!") == [
+        "knee",
+        "replacement",
+        "years",
+        "waiting",
+        "period",
+    ]
+    assert keywords("no long words here") == ["long", "words", "here"]
+    assert keywords("a b cd") == []
+
+
+def test_keyword_list_is_ranked_by_matched_word_count(db: psycopg.Connection) -> None:
+    words = keywords(PHRASE)
+    hits = keyword_candidates(db, PHRASE, POLICY)
+    assert 0 < len(hits) <= 15
+    assert len({c.clause_id for c in hits}) == len(hits)
+    counts = [sum(1 for w in words if w in c.text.lower()) for c in hits]
+    assert all(count >= 1 for count in counts)
+    assert counts == sorted(counts, reverse=True)
+    assert all(c.clause_id.startswith(f"{POLICY}:") for c in hits)
+
+
+def test_dense_list_has_at_most_fifteen_clauses_of_the_policy(db: psycopg.Connection) -> None:
+    hits = dense_candidates(db, PHRASE, POLICY, load_settings())
+    assert 0 < len(hits) <= 15
+    assert all(c.clause_id.startswith(f"{POLICY}:") for c in hits)
+
+
+def test_show_returns_full_clause_and_none_for_unknown_id(db: psycopg.Connection) -> None:
+    (clause_id,) = db.execute("select clause_id from clause where policy_id = %s order by clause_id limit 1", (POLICY,)).fetchone()
+    clause = clause_by_id(db, clause_id)
+    assert clause is not None and clause.clause_id == clause_id
+    assert clause_by_id(db, f"{POLICY}:wording:NOPE.0") is None
+    assert format_full(clause).startswith(clause_id)
+
+
+def test_candidate_line_has_id_path_type_page_and_short_snippet() -> None:
+    long_text = "word " * 100
+    cand = Candidate("p:wording:B.1", "B.1 > B.1.2", "benefit", 12, 13, long_text)
+    line = format_candidate(3, cand)
+    assert line.startswith(" 3. p:wording:B.1 | B.1 > B.1.2 | benefit | pp.12-13 | ")
+    assert len(line.split(" | ")[-1]) == 200
+
+
+def test_empty_listing_says_no_results() -> None:
+    assert format_listing("DENSE", []) == "DENSE: no results"

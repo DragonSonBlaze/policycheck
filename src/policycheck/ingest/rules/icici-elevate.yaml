@@ -1,0 +1,18 @@
+# S4 overrides for icici-elevate (checked against data/processed/icici-elevate__wording.pages.jsonl).
+# Definitions are written as quoted terms: "Accident" means ..., "Accident" or "Accidental" means ...,
+# "Insured" / "Insured Person" means ..., "Hemiplegia" (optional note) means ... The first quoted term is
+# the heading and defines_term; the ID is a slug of it ("room-rent"). segment.py also starts a new clause
+# at each such quoted definition found mid-line (DEFINITION_BREAK_RE), so one line holds many definitions.
+# The unquoted "Immediate Family means ..." and "We/ Our/ Ours/ Us means ..." forms are covered by the
+# second pattern.
+extra_markers:
+  - pattern: '^(?:Standard Definitions\s+)?"(?P<term>[^"]{2,100})"(?:\s*\([^)]*\))?(?:\s*(?:or|/)\s*"[^"]+")*(?=\s*means\b)'
+    kind: item
+    id_template: "{term}"
+    slug_group: term
+    heading_group: term
+  - pattern: '^(?:Standard Definitions\s+)?(?P<term>[A-Z][A-Za-z()\-/&\x27]*(?:\s+[A-Za-z()\-/&\x27]+){0,4})(?=\s+means\s)'
+    kind: item
+    id_template: "{term}"
+    slug_group: term
+    heading_group: term

@@ -56,12 +56,12 @@ ONLINE (per claim)
 ```
 policy(policy_id PK, insurer, product, uin, doc_version, source_url, sha256)
 
-clause(clause_id PK,            -- "{policy_id}:{doc_type}:{section_no}", e.g. "hdfc-optima-secure:pw:C.2.1", "...:pw:Excl03"
-       policy_id FK, doc_type,  -- 'pw' | 'cis'
+clause(clause_id PK,            -- "{policy_id}:{doc_type}:{section_no}", e.g. "hdfc-optima-secure:wording:C.2.1", "...:wording:Excl03"
+       policy_id FK, doc_type,  -- 'wording' | 'cis'
        section_no, section_path,-- "C > C.2 > C.2.1"
        heading, text,           -- cleaned text, the ONLY text the LLM ever reads
        page_start, page_end,
-       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|other
+       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|table_row|other
        defines_term NULL,       -- e.g. "Pre-Existing Disease"
        refs_raw  JSONB,         -- reference strings as found
        refs_out  TEXT[])        -- resolved clause_ids

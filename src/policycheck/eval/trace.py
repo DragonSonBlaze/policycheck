@@ -1,0 +1,71 @@
+"""S10: one trace record per evaluated case (one line of results/<run_id>/traces.jsonl).
+
+Metrics read only these records, so a run can be re-scored or compared without calling anything again.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from policycheck.answer.verdict import Finding
+from policycheck.llm.client import CallMeta
+
+Status = Literal["ok", "dry_run", "error"]
+
+
+class RankEntry(BaseModel):
+    """Where one gold clause landed. Ranks are 1-based; None means absent from that list."""
+
+    clause_id: str
+    per_facet: dict[str, int | None]
+    merged_rank: int | None
+    in_final_context: bool
+
+
+class LlmCall(BaseModel):
+    """One LLM call made for a case: the role and CallMeta fields (cache hits report zero tokens)."""
+
+    role: str
+    meta: CallMeta
+
+
+class GoldLabel(BaseModel):
+    """The labels copied from the case, so a trace is readable without the cases file."""
+
+    gold_verdict: str | None
+    gold_clause_ids: list[str]
+    acceptable_clause_ids: list[str]
+    gold_payable_inr: int | None
+
+
+class CaseTrace(BaseModel):
+    """Everything one case produced in one run."""
+
+    run_id: str
+    setup: str
+    split: str
+    case_id: str
+    policy_id: str
+    category: str
+    scenario: str
+    gold: GoldLabel
+    status: Status
+    error: str | None = None
+    facts: dict | None = None
+    facets: list[dict] | None = None
+    per_facet: dict[str, list[str]] = Field(default_factory=dict)
+    merged_clause_ids: list[str] = Field(default_factory=list)
+    context_clause_ids: list[str] = Field(default_factory=list)
+    rank_log: list[RankEntry] = Field(default_factory=list)
+    system_verdict: str | None = None
+    system_summary: str | None = None
+    findings: list[Finding] = Field(default_factory=list)
+    dropped_findings: list[Finding] = Field(default_factory=list)
+    timings_ms: dict[str, float] = Field(default_factory=dict)
+    llm_calls: list[LlmCall] = Field(default_factory=list)
+
+    def cited_clause_ids(self) -> list[str]:
+        """Clause ids the answer cites (kept findings only), unique, in finding order."""
+        return list(dict.fromkeys(f.clause_id for f in self.findings))

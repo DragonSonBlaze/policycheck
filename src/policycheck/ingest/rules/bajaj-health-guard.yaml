@@ -1,0 +1,9 @@
+# S4 overrides for bajaj-health-guard (checked against data/processed/bajaj-health-guard__wording.pages.jsonl).
+# Headers are "SECTION B) DEFINITIONS- STANDARD DEFINITIONS". The specific definitions restart at 1,
+# so they get their own container B.2 (otherwise "1." would collide with the standard definitions).
+extra_markers:
+  - pattern: '^SECTION\s+B\)\s*DEFINITIONS-\s*SPECIFIC'
+    kind: container
+    id_template: "B.2"
+  - pattern: '^SECTION\s+(?P<no>[A-H])\)'
+    kind: container

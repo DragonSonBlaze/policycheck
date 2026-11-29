@@ -1,0 +1,10 @@
+# S4 overrides for hdfc-optima-secure (checked against data/processed/hdfc-optima-secure__wording.pages.jsonl).
+# Page 1 is the table of contents: its "A.1.1 Standard Definitions" and "B.1 ..." lines look like markers.
+skip_pages: [1]
+extra_markers:
+  # "SECTION A. DEFINITIONS 1.1." / "SECTION B. BENEFITS 1." are the section headers.
+  - pattern: '^SECTION\s+(?P<no>[A-H])\.\s'
+    kind: container
+  # Definitions are printed as "Def. 4." on their own line, with the term on the next line.
+  - pattern: '^Def\.\s*(?P<no>\d+)\.'
+    kind: item

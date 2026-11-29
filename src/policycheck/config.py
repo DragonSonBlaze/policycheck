@@ -56,6 +56,13 @@ class ChunkConfig(BaseModel):
     max_tokens: int
 
 
+class PriceConfig(BaseModel):
+    """Dollar price per million tokens for one model."""
+
+    input: float
+    output: float
+
+
 class PathsConfig(BaseModel):
     """Workspace-relative or absolute paths."""
 
@@ -75,6 +82,7 @@ class Settings(BaseModel):
     retrieval: RetrievalConfig
     chunk: ChunkConfig
     paths: PathsConfig
+    prices_per_mtok: dict[str, PriceConfig] = Field(default_factory=dict)
     database_url: str = DEFAULT_DATABASE_URL
     anthropic_api_key: str | None = Field(default=None, repr=False)
     no_cache: bool = False

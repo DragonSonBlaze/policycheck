@@ -1,0 +1,13 @@
+# S4 overrides for abhi-activ-one-max (checked against data/processed/abhi-activ-one-max__wording.pages.jsonl).
+extra_markers:
+  # Section headers "Section A. Preamble", "Section E. General Terms and Conditions" (no lettered
+  # subsection markers, so without this the items below them would collide).
+  - pattern: '^Section\s+(?P<no>[A-H])\.\s'
+    kind: container
+  # Definitions in B.1 are printed "Accident: Sudden, unforeseen ..." with no number. A term of up to
+  # four words before a colon starts a clause; the ID uses a slug ("B.1.accident").
+  - pattern: '^(?P<term>[A-Z][A-Za-z()\-/&\x27]*(?:\s+[A-Za-z()\-/&\x27]+){0,3}):\s+(?=[A-Z])'
+    kind: item
+    id_template: "{term}"
+    slug_group: term
+    heading_group: term
