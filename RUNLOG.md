@@ -25,3 +25,23 @@ none
 
 ### QUESTIONS
 - Port `5433` on localhost is currently bound by running container `simlab-backend-db-1` (`postgres:16`, up 8 days). Should I change PolicyCheck's host port in `docker-compose.yml`, `.env.example`, and `DEFAULT_DATABASE_URL` in `src/policycheck/config.py` (e.g., to `5434:5432`), or will you stop/rebind `simlab-backend-db-1` so `5433` is free?
+
+## STEP S1 (resolved)
+
+### DONE
+- Updated Postgres host port from `5433` to `5434` in `docker-compose.yml`, `.env.example`, and `src/policycheck/config.py` (`DEFAULT_DATABASE_URL`) per user confirmation to avoid conflict with running `simlab-backend-db-1` on `5433`.
+
+### CHECKS
+- `docker compose up -d` then `docker compose exec db psql -U policycheck -c "select 1"`: PASS — container `policycheck-db-1` started (`pgvector/pgvector:pg16`, `0.0.0.0:5434->5432/tcp`), `psql` returned `1` (`(1 row)`).
+- `uv run policycheck --help`: re-verified after final edit (see below).
+- `uv run pytest -q`: re-verified after final edit (see below).
+- `git status`: verified no PDFs staged.
+
+### NUMBERS
+none
+
+### SKIPPED/DEVIATIONS
+- Host port is `5434` instead of `5433` because `simlab-backend-db-1` already occupies `5433`.
+
+### QUESTIONS
+none

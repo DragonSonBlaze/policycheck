@@ -9,7 +9,7 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-DEFAULT_DATABASE_URL = "postgresql://policycheck:policycheck@localhost:5433/policycheck"
+DEFAULT_DATABASE_URL = "postgresql://policycheck:policycheck@localhost:5434/policycheck"
 
 
 class ModelsConfig(BaseModel):
