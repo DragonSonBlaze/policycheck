@@ -1,0 +1,28 @@
+models:
+  facets: claude-haiku-5-5
+  verdict: claude-opus-5-5
+  judge: claude-sonnet-5-5
+
+effort:
+  facets: low
+  verdict: medium
+
+embedding:
+  model: BAAI/bge-base-en-v1.5
+  dim: 768
+  query_prefix: "Represent this sentence for searching relevant passages: "
+
+retrieval:
+  pool_k: 30
+  final_k: 5
+  max_facets: 6
+
+chunk:
+  max_tokens: 400
+
+paths:
+  raw: data/raw
+  processed: data/processed
+  cases: data/cases/cases.jsonl
+  results: results
+  llm_cache: .cache/llm

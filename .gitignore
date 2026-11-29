@@ -1,0 +1,10 @@
+data/raw/
+data/processed/
+results/*/*
+!results/*/summary.md
+.env
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

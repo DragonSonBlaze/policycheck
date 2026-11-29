@@ -1,0 +1,5 @@
+"""PolicyCheck package."""
+
+from policycheck.config import Settings, load_settings
+
+__all__ = ["Settings", "load_settings"]
