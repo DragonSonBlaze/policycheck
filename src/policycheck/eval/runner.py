@@ -17,7 +17,7 @@ from typing import Literal
 import psycopg
 from pgvector.psycopg import register_vector
 
-from policycheck.answer.context import fetch_clauses
+from policycheck.answer.context import context_rows, fetch_clauses
 from policycheck.answer.verdict import run_verdict
 from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import Case, known_clause_ids, load_cases, validate_cases
@@ -25,9 +25,9 @@ from policycheck.eval.metrics import compute_metrics
 from policycheck.eval.report import render_compare, render_summary
 from policycheck.eval.trace import CaseTrace, GoldLabel, LlmCall, RankEntry
 from policycheck.index.db import connect
-from policycheck.retrieve.pipeline import RetrievalResult, retrieve
+from policycheck.retrieve.pipeline import SETUPS, RetrievalResult, retrieve
 
-Setup = Literal["a0", "a"]
+Setup = Literal["a0", "a", "d"]
 TRACES_NAME = "traces.jsonl"
 SUMMARY_NAME = "summary.md"
 
@@ -93,6 +93,8 @@ def _gold(case: Case) -> GoldLabel:
         gold_clause_ids=case.gold_clause_ids,
         acceptable_clause_ids=case.acceptable_clause_ids,
         gold_payable_inr=case.gold_payable_inr,
+        gold_dependency_ids=case.gold_dependency_ids,
+        decided_by_exception=case.decided_by_exception,
     )
 
 
@@ -111,8 +113,11 @@ def _base_trace(case: Case, run_id: str, setup: str) -> dict:
 
 def _retrieval_fields(result: RetrievalResult, settings: Settings) -> dict:
     merged_ids = [r.clause_id for r in result.ranked]
-    context_ids = merged_ids[: settings.retrieval.final_k]
+    primary_ids = merged_ids[: settings.retrieval.final_k]
+    context_ids = [*primary_ids, *(e.clause_id for e in result.expansions if e.clause_id not in primary_ids)]
     return {
+        "expansions": [e.model_dump(mode="json") for e in result.expansions],
+        "expansion_tokens": result.expansion_tokens,
         "facts": result.facts.model_dump(mode="json") if result.facts is not None else None,
         "facets": [f.model_dump(mode="json") for f in result.facets] if result.facets is not None else None,
         "per_facet": result.per_facet,
@@ -141,12 +146,14 @@ def run_case(
         )
         fields = _retrieval_fields(result, settings)
         verdict_fields: dict = {}
+        if case.gold_dependency_ids:
+            types = fetch_clauses(conn, case.gold_dependency_ids)
+            fields["dependency_clause_types"] = {cid: row.clause_type for cid, row in types.items()}
         if not retrieval_only:
-            context_ids = fields["context_clause_ids"]
-            clauses = fetch_clauses(conn, context_ids)
-            rows = [clauses[cid] for cid in context_ids if cid in clauses]
+            primary_ids = fields["merged_clause_ids"][: settings.retrieval.final_k]
+            rows = context_rows(conn, primary_ids, result.expansions)
             started = time.perf_counter()
-            run = run_verdict(case.scenario, result.facts, rows)
+            run = run_verdict(case.scenario, result.facts, rows, dependency_tags=setup == "d")
             fields["timings_ms"]["verdict"] = round((time.perf_counter() - started) * 1000, 1)
             fields["llm_calls"].append(LlmCall(role="verdict", meta=run.meta))
             verdict_fields = {
@@ -179,7 +186,7 @@ def run_eval(
     now: datetime | None = None,
 ) -> EvalRun:
     """Run one setup on one split and write its folder under results/."""
-    if setup not in ("a0", "a"):
+    if setup not in SETUPS:
         raise ValueError(f"unknown setup {setup!r}")
     cfg = settings or load_settings()
     owned = conn is None

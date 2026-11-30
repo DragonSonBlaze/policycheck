@@ -8,7 +8,7 @@ import psycopg
 from pgvector.psycopg import register_vector
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-TABLES = ("policy", "clause", "chunk", "term_index", "unresolved_ref")
+TABLES = ("policy", "clause", "chunk", "term_index", "unresolved_ref", "clause_edge")
 
 
 def connect(database_url: str) -> psycopg.Connection:

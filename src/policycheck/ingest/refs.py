@@ -21,10 +21,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import BaseModel
+from rapidfuzz import fuzz
 
 from policycheck.ingest.segment import Clause, RawRef
 
-R1_RE = re.compile(r"\b(?:Section|section|Clause|clause|Sr\.?\s?No\.?|point)\s+([A-H]?\.?\d+(?:\.\d+){0,3})")
+# Name anchor: the name written after a reference ("Section B-1 (Base Coverage)", "Section C.2 - Specific Exclusions").
+NAME_PAREN_RE = re.compile(r"^\s*\(([^()]{3,80})\)")
+NAME_DASH_RE = re.compile(r"^\s*[-–:]\s*([^\n]{3,200})")
+NAME_PUNCT_SPLIT_RE = re.compile(r"[.,;:()\[\]]")
+NAME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'&/]*")
+NAME_MAX_WORDS = 6
+NAME_MATCH_MIN = 85  # rapidfuzz token_set_ratio, 0-100
+
+# A section number: optional letter with "." or "-" ("B.1", "B-1", "B1"), or a bare number. "B-1.1(Hospitalization)" stops at "(".
+R1_RE = re.compile(r"\b(?:Section|section|Clause|clause|Sr\.?\s?No\.?|point)\s+((?:[A-H][.\-]?|\.)?\d+(?:\.\d+){0,3})")
 R2_RE = re.compile(r"\b(?:Code[\s-]*)?Excl\s?(\d{2})\b")
 R3_RE = re.compile(r"\bas defined (?:in|under) ([^,.;]{3,60})")
 # Text that follows an R1 match and makes it a reference to a law, not to a clause of this policy.
@@ -44,6 +54,7 @@ TERM_BOUNDARY = r"(?<![A-Za-z0-9])"
 CONTAINER_MAX_CHILDREN = 5
 GROUP_SEGMENT_RE = re.compile(r"\.g\d+(?=\.|$)")
 LETTER_DIGIT_RE = re.compile(r"^([A-H])(?=\d)")
+LETTER_HYPHEN_RE = re.compile(r"^([A-H])-(?=\d)")  # "B-1.1" reads as "B.1.1"
 ROOT_RE = re.compile(r"^([A-H])(?=[.\-]|$)")
 NON_CLAUSE_TYPES = ("table_row", "cis_row")
 
@@ -60,6 +71,7 @@ class TermEntry(BaseModel):
 def normalize_key(section_no: str) -> str:
     """Lookup key for a section number: drop "#N", drop ".gN" group segments, and read "B1" as "B.1"."""
     key = GROUP_SEGMENT_RE.sub("", section_no.split("#")[0])
+    key = LETTER_HYPHEN_RE.sub(r"\1.", key)
     key = LETTER_DIGIT_RE.sub(r"\1.", key)
     return key.strip().lstrip(".")
 
@@ -153,6 +165,11 @@ class ClauseIndex:
         self.by_key: dict[tuple[str, str], list[Clause]] = defaultdict(list)
         self.children: dict[tuple[str, str], list[Clause]] = defaultdict(list)
         wording = [c for c in clauses if c.doc_type == "wording"]
+        # Name anchor (step 1): every wording clause of a policy that can carry a heading match.
+        self.named_by_policy: dict[str, list[Clause]] = defaultdict(list)
+        for clause in wording:
+            if clause.clause_type not in NON_CLAUSE_TYPES:
+                self.named_by_policy[clause.policy_id].append(clause)
         for clause in wording:
             for key in clause_keys(clause.section_no, clause.text):
                 if clause not in self.by_key[(clause.policy_id, key)]:
@@ -236,16 +253,74 @@ def pick_clause(cands: list[Clause], src: Clause, ref_type: str) -> Resolution:
     return Resolution("ambiguous", reason=f"ambiguous: {len(cands)} clauses share this section")
 
 
+def extract_name(text: str, end: int) -> str | None:
+    """The name written right after a reference ending at `end`: a parenthesised name, or the words after a dash
+    or colon (up to NAME_MAX_WORDS, stopping at punctuation). Lettered sub-items like "(k)" are not names."""
+    rest = text[end : end + 200]
+    paren = NAME_PAREN_RE.match(rest)
+    if paren and re.search(r"[A-Za-z]{3}", paren.group(1)):
+        return " ".join(paren.group(1).split())
+    dash = NAME_DASH_RE.match(rest)
+    if dash:
+        head = NAME_PUNCT_SPLIT_RE.split(dash.group(1), maxsplit=1)[0]
+        words = NAME_WORD_RE.findall(head)[:NAME_MAX_WORDS]
+        if words:
+            return " ".join(words)
+    return None
+
+
+def name_score(name: str, heading: str) -> float:
+    """token_set_ratio of a referenced name against a clause heading, case-insensitive (0-100)."""
+    if not heading.strip():
+        return 0.0
+    return float(fuzz.token_set_ratio(name.lower(), heading.lower()))
+
+
+def _is_exact(clause: Clause, key: str) -> bool:
+    """The clause's own printed number is the key ("B.1"), not a group-form alias ("B.g2.1" answers to "B.1")."""
+    return GROUP_SEGMENT_RE.search(clause.section_no.split("#")[0]) is None and normalize_key(clause.section_no) == key
+
+
+def name_anchor(index: ClauseIndex, src: Clause, key: str, name: str) -> Resolution | None:
+    """Step 1. A candidate whose heading fuzzy-matches the name wins over every other rule. Key candidates are
+    tried first; when none matches, all clauses of the policy are searched by heading. None when nothing matches."""
+    pol = src.policy_id
+    key_cands = [c for c in index.by_key.get((pol, key), []) if c.clause_id != src.clause_id]
+    hits = [c for c in key_cands if name_score(name, c.heading) >= NAME_MATCH_MIN]
+    if not hits:
+        scored = [
+            (name_score(name, c.heading), c)
+            for c in index.named_by_policy.get(pol, [])
+            if c.clause_id != src.clause_id
+        ]
+        scored = [(s, c) for s, c in scored if s >= NAME_MATCH_MIN]
+        if scored:
+            best = max(s for s, _ in scored)
+            hits = [c for s, c in scored if s == best]
+    if not hits:
+        return None
+    res = pick_clause(hits, src, "R1")
+    return res if res.kind == "clause" else None
+
+
 def _lettered_variants(key: str) -> list[str]:
     """Prefixes a bare number may carry: a lettered section ("C.2.9") or an S-prefixed one ("S1", "S1.17")."""
     return [f"{letter}.{key}" for letter in LETTERS] + [f"S{key}"]
 
 
-def resolve_section(index: ClauseIndex, src: Clause, ref_type: str, raw_no: str) -> Resolution:
-    """Resolve an R1 or R2 section key inside the source policy's wording."""
+def resolve_section(index: ClauseIndex, src: Clause, ref_type: str, raw_no: str, name: str | None = None) -> Resolution:
+    """Resolve an R1 or R2 section key inside the source policy's wording.
+    Order: name anchor (step 1), exact printed number over alias keys (step 2), then the tie-break chain (step 3)."""
     key = normalize_key(raw_no)
     pol = src.policy_id
+    if name and ref_type == "R1":
+        named = name_anchor(index, src, key, name)
+        if named is not None:
+            return named
     direct = index.by_key.get((pol, key), [])
+    exact = [c for c in direct if c.clause_id != src.clause_id and _is_exact(c, key)]
+    if exact:
+        direct = exact
     if direct:
         return pick_clause(direct, src, ref_type)
     if index.table_alias.get((pol, key)):
@@ -310,7 +385,8 @@ def _matches(src: Clause, index: ClauseIndex, stats: Stats) -> list[_Match]:
         ):
             stats.dropped_external += 1
             continue
-        out.append(_Match("R1", m.group(0), resolve_section(index, src, "R1", m.group(1))))
+        name = extract_name(src.text, m.end())
+        out.append(_Match("R1", m.group(0), resolve_section(index, src, "R1", m.group(1), name)))
     for m in R2_RE.finditer(src.text):
         out.append(_Match("R2", m.group(0), resolve_section(index, src, "R2", f"Excl{m.group(1)}")))
     for m in R3_RE.finditer(src.text):

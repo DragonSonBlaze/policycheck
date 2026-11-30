@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from enum import Enum
+
+from pathlib import Path
 
 import typer
 from pgvector.psycopg import register_vector
 
-from policycheck.answer.context import fetch_clauses
-from policycheck.answer.render import TOP_SHOWN, render_retrieval, render_verdict
+from policycheck.answer.context import context_rows, fetch_clauses
+from policycheck.answer.render import TOP_SHOWN, render_expansions, render_retrieval, render_verdict
 from policycheck.answer.verdict import run_verdict
-from policycheck.config import load_settings
+from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import CaseError
 from policycheck.eval.labelhelper import (
     clause_by_id,
@@ -22,6 +25,7 @@ from policycheck.eval.labelhelper import (
 )
 from policycheck.eval.runner import compare_runs, run_eval
 from policycheck.index.db import connect
+from policycheck.retrieve.pipeline import load_facets_file, retrieve
 from policycheck.index.load import rebuild as rebuild_index
 from policycheck.ingest.clean import clean_document, render_cleaning_report, write_pages_jsonl
 from policycheck.ingest.extract import extract_pdf
@@ -43,9 +47,20 @@ from policycheck.ingest.refs import (
     write_term_index,
     write_unresolved,
 )
+from policycheck.ingest import edge_qa
+from policycheck.ingest import link_llm as llm_pass
+from policycheck.ingest.link import (
+    EDGE_TYPES,
+    SAMPLE_SEED,
+    Edge,
+    build_graph,
+    render_edge_report,
+    write_cues,
+    write_edges,
+    write_indegree,
+)
 from policycheck.ingest.segment import RULES_DIR, Clause
 from policycheck.ingest.segment_report import evaluate, render_report, segment_corpus
-from policycheck.retrieve.pipeline import retrieve
 
 REFS_GATE_PCT = 70.0
 CHUNK_REPORT_KEY = "S5-chunks"
@@ -61,6 +76,12 @@ ingest_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(ingest_app, name="ingest")
+
+edges_app = typer.Typer(
+    help="Edge QA: stats, samples to hand-check, precision from the filled CSVs, one clause's edges.",
+    no_args_is_help=True,
+)
+app.add_typer(edges_app, name="edges")
 
 
 @ingest_app.command("fetch")
@@ -216,6 +237,146 @@ def ingest_refs() -> None:
         typer.echo("GATE PASS")
 
 
+@ingest_app.command("link")
+def ingest_link() -> None:
+    """Build the clause dependency graph (E1), after `ingest refs`.
+
+    Writes edges.jsonl, unresolved_cues.jsonl, clause_indegree.json and edge_report.md, and rewrites
+    clauses.jsonl with has_inline_exception set (every other field is unchanged).
+    """
+    settings = load_settings()
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    clauses = [
+        Clause.model_validate_json(line)
+        for line in (processed_dir / "clauses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    result = build_graph(clauses)
+    write_clauses(result.clauses, processed_dir / "clauses.jsonl")
+    write_edges(result.edges, processed_dir / "edges.jsonl")
+    write_cues(result.cues, processed_dir / "unresolved_cues.jsonl")
+    write_indegree(result.indegree, processed_dir / "clause_indegree.json")
+    (processed_dir / "edge_report.md").write_text(render_edge_report(result), encoding="utf-8")
+    by_type = Counter(edge.type for edge in result.edges)
+    typer.echo(f"Wrote {len(result.edges)} edges to {processed_dir / 'edges.jsonl'}")
+    for edge_type in EDGE_TYPES:
+        typer.echo(f"  {edge_type}: {by_type.get(edge_type, 0)}")
+    typer.echo(f"Unresolved cue sentences: {len(result.cues)}")
+    typer.echo(f"Clauses with has_inline_exception: {sum(1 for c in result.clauses if c.has_inline_exception)}")
+    typer.echo(f"Wrote {processed_dir / 'edge_report.md'}")
+
+
+@ingest_app.command("link-llm")
+def ingest_link_llm(
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Only the first N unresolved cue sentences."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count sentences and candidates and estimate the cost. No call."),
+    apply: bool = typer.Option(False, "--apply", help="Append accepted edges to edges.jsonl (default: edges_llm_proposed.jsonl)."),
+) -> None:
+    """LLM pass for exception cues without a resolved reference (E2). Uses the facets model."""
+    settings = load_settings()
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    clauses = [
+        Clause.model_validate_json(line)
+        for line in (processed_dir / "clauses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    cues = llm_pass.load_cues(processed_dir / "unresolved_cues.jsonl")
+    if dry_run:
+        report = llm_pass.dry_run(cues, clauses, limit=limit, settings=settings)
+        typer.echo(f"Dry run (no call): model {report.model}")
+        typer.echo(f"  sentences: {report.sentences}")
+        typer.echo(f"  candidates per sentence: mean {report.candidates_mean:.1f}, max {report.candidates_max}")
+        typer.echo(f"  estimated input tokens: {report.est_input_tokens}, output tokens: {report.est_output_tokens}")
+        typer.echo(f"  estimated cost: ${report.est_cost_usd:.4f} (input priced in full, prompt caching not counted)")
+        return
+    result = llm_pass.run_link_llm(cues, clauses, limit=limit, settings=settings)
+    stats = result.stats
+    if apply:
+        added = llm_pass.append_edges(result.edges, processed_dir / "edges.jsonl")
+        typer.echo(f"Appended {added} llm edges to {processed_dir / 'edges.jsonl'} (rebuild the index to load them)")
+    else:
+        proposed = processed_dir / llm_pass.PROPOSED_FILE
+        llm_pass.write_proposed(result.edges, proposed)
+        typer.echo(f"Wrote {len(result.edges)} proposed edges to {proposed} (use --apply to add them to edges.jsonl)")
+    typer.echo(
+        f"sentences {stats.sentences}, calls {stats.calls}, accepted {stats.accepted}, NONE {stats.none_answers}, "
+        f"below {llm_pass.MIN_CONFIDENCE} {stats.low_confidence}, outside candidates {stats.outside_candidates}, "
+        f"cost ${stats.cost_usd:.4f}"
+    )
+
+
+def _load_edges_and_clauses(settings: Settings) -> tuple[list[Edge], dict[str, Clause]]:
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    edges = [
+        Edge.model_validate_json(line)
+        for line in (processed_dir / "edges.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    clauses = {
+        c.clause_id: c
+        for c in (
+            Clause.model_validate_json(line)
+            for line in (processed_dir / "clauses.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    }
+    return edges, clauses
+
+
+@edges_app.command("stats")
+def edges_stats(policy: str | None = typer.Option(None, "--policy", help="policy_id, e.g. hdfc-optima-secure.")) -> None:
+    """Edge counts per type and method (edges.jsonl)."""
+    settings = load_settings()
+    edges, _ = _load_edges_and_clauses(settings)
+    typer.echo(edge_qa.stats_table(edge_qa.filter_policy(edges, policy)))
+
+
+@edges_app.command("sample")
+def edges_sample(
+    edge_type: str = typer.Option(..., "--type", help="One of the edge types, e.g. SUBJECT_TO."),
+    n: int = typer.Option(20, "--n", min=1, help="Number of edges to sample."),
+    policy: str | None = typer.Option(None, "--policy", help="policy_id to sample from."),
+    seed: int = typer.Option(SAMPLE_SEED, "--seed", help="Sampling seed (reproducible)."),
+) -> None:
+    """Print a sample of edges and write data/processed/edge_qa_<type>.csv with an empty `correct` column."""
+    if edge_type not in EDGE_TYPES:
+        typer.echo(f"ERROR: --type must be one of {', '.join(EDGE_TYPES)}", err=True)
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    edges, clauses = _load_edges_and_clauses(settings)
+    sample = edge_qa.sample_edges(edge_qa.filter_policy(edges, policy), edge_type, n, seed)
+    for edge in sample:
+        src, dst = clauses[edge.src], clauses[edge.dst]
+        typer.echo(f"{src.heading[:60]} -> {dst.heading[:60]} [{edge.method}]")
+        typer.echo(f"    {edge.evidence}")
+    out = edge_qa.qa_path(settings.resolve_path(settings.paths.processed), edge_type)
+    edge_qa.write_qa_csv(edge_qa.qa_rows(sample, clauses), out)
+    typer.echo(f"Sampled {len(sample)} {edge_type} edges (seed {seed}). Wrote {out}")
+
+
+@edges_app.command("precision")
+def edges_precision() -> None:
+    """Precision per type from the filled data/processed/edge_qa_*.csv files (blank rows skipped)."""
+    settings = load_settings()
+    processed_dir = settings.resolve_path(settings.paths.processed)
+    paths = sorted(processed_dir.glob("edge_qa_*.csv"))
+    if not paths:
+        typer.echo("No edge_qa_*.csv files yet. Run `policycheck edges sample --type <TYPE>` first.")
+        return
+    typer.echo(edge_qa.precision_table(edge_qa.precision_by_type(paths)))
+
+
+@edges_app.command("show")
+def edges_show(clause_id: str = typer.Argument(..., help="clause_id, e.g. hdfc-optima-secure:wording:B.2.3.")) -> None:
+    """Out-edges and in-edges of one clause, with evidence."""
+    settings = load_settings()
+    edges, clauses = _load_edges_and_clauses(settings)
+    if clause_id not in clauses:
+        typer.echo(f"ERROR: unknown clause_id {clause_id!r}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(edge_qa.describe_clause(clause_id, edges, clauses))
+
+
 @ingest_app.command("chunk")
 def ingest_chunk() -> None:
     """Build embedding chunks (S5): data/processed/chunks.jsonl and the S5 chunk section of the report.
@@ -263,20 +424,26 @@ def index(
 
 
 class SetupChoice(str, Enum):
-    """Retrieval setups available in V1."""
+    """Retrieval setups: a0 and a (V1), d (E3: a plus dependency-closed expansion)."""
 
     a0 = "a0"
     a = "a"
+    d = "d"
 
 
 @app.command()
 def ask(
     scenario: str = typer.Argument(..., help="The claim, in plain English."),
     policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
-    setup: SetupChoice = typer.Option(..., "--setup", help="a0: raw scenario as query. a: LLM facets."),
+    setup: SetupChoice = typer.Option(..., "--setup", help="a0: raw scenario. a: LLM facets. d: a + expansion."),
     retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Stop after retrieval (no verdict call)."),
+    facets_file: Path | None = typer.Option(
+        None,
+        "--facets-file",
+        help="JSON with facts and facets ({\"facts\": {...}, \"facets\": [...]}), used instead of the facets LLM call.",
+    ),
 ) -> None:
-    """Answer a claim scenario against one policy (S8 retrieval, S9 verdict)."""
+    """Answer a claim scenario against one policy (S8 retrieval, S9 verdict, E3 expansion for setup d)."""
     settings = load_settings()
     conn = connect(settings.database_url)
     register_vector(conn)
@@ -284,17 +451,33 @@ def ask(
         if conn.execute("select 1 from policy where policy_id = %s", (policy,)).fetchone() is None:
             typer.echo(f"ERROR: unknown policy_id {policy!r}", err=True)
             raise typer.Exit(code=1)
-        result = retrieve(scenario, policy, setup.value, settings=settings, conn=conn)
+        if facets_file is not None and not facets_file.is_file():
+            typer.echo(f"ERROR: facets file not found: {facets_file}", err=True)
+            raise typer.Exit(code=1)
+        facets_override = load_facets_file(facets_file) if facets_file is not None else None
+        try:
+            result = retrieve(
+                scenario, policy, setup.value, settings=settings, conn=conn, facets_override=facets_override
+            )
+        except ValueError as exc:
+            typer.echo(f"ERROR: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
         top_ids = [item.clause_id for item in result.ranked]
-        if retrieval_only:
-            clauses = fetch_clauses(conn, top_ids[:TOP_SHOWN])
-            typer.echo(render_retrieval(result, clauses))
-            return
         final_k = settings.retrieval.final_k
-        context_ids = top_ids[:final_k]
+        if retrieval_only:
+            shown = [*top_ids[:TOP_SHOWN], *(e.clause_id for e in result.expansions)]
+            clauses = fetch_clauses(conn, shown)
+            typer.echo(render_retrieval(result, clauses))
+            if setup.value == "d":
+                typer.echo(render_expansions(result.expansions, clauses, result.inline_notes))
+            return
+        context = context_rows(conn, top_ids[:final_k], result.expansions)
         clauses = fetch_clauses(conn, top_ids)
-        context = [clauses[cid] for cid in context_ids if cid in clauses]
-        run = run_verdict(scenario, result.facts, context)
+        clauses.update({row.clause_id: row for row in context})
+        if setup.value == "d":
+            typer.echo(render_expansions(result.expansions, clauses, result.inline_notes))
+            typer.echo("")
+        run = run_verdict(scenario, result.facts, context, dependency_tags=setup.value == "d")
         typer.echo(render_verdict(run, clauses, result.timings_ms))
     finally:
         conn.close()

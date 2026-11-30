@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from policycheck.answer.verdict import Finding
 from policycheck.llm.client import CallMeta
+from policycheck.retrieve.expand import Expansion
 
 Status = Literal["ok", "dry_run", "error"]
 
@@ -38,6 +39,8 @@ class GoldLabel(BaseModel):
     gold_clause_ids: list[str]
     acceptable_clause_ids: list[str]
     gold_payable_inr: int | None
+    gold_dependency_ids: list[str] = Field(default_factory=list)
+    decided_by_exception: bool = False
 
 
 class CaseTrace(BaseModel):
@@ -65,6 +68,10 @@ class CaseTrace(BaseModel):
     dropped_findings: list[Finding] = Field(default_factory=list)
     timings_ms: dict[str, float] = Field(default_factory=dict)
     llm_calls: list[LlmCall] = Field(default_factory=list)
+    # E3 (setup d): expansions added to the context, their token count, and the clause_type of each gold dependency.
+    expansions: list[Expansion] = Field(default_factory=list)
+    expansion_tokens: int = 0
+    dependency_clause_types: dict[str, str] = Field(default_factory=dict)
 
     def cited_clause_ids(self) -> list[str]:
         """Clause ids the answer cites (kept findings only), unique, in finding order."""

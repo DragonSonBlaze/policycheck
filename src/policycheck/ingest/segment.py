@@ -87,6 +87,8 @@ class Clause(BaseModel):
     defines_term: str | None = None
     refs_raw: list[RawRef] = Field(default_factory=list)
     refs_out: list[str] = Field(default_factory=list)
+    # E1: a sentence in this clause carries an exception/override cue but no resolved reference (set by ingest link).
+    has_inline_exception: bool = False
 
 
 class ExtraMarker(BaseModel):

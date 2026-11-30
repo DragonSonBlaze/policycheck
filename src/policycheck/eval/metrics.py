@@ -64,6 +64,65 @@ def citation_recall(cited: Sequence[str], gold: Sequence[str]) -> float | None:
     return len(set(cited) & set(gold)) / len(set(gold))
 
 
+def dependency_closure_recall(gold_dependency_ids: Sequence[str], context_ids: Sequence[str]) -> float | None:
+    """|gold dependencies ∩ final context| / |gold dependencies|. None when the case has no gold dependencies."""
+    if not gold_dependency_ids:
+        return None
+    return len(set(gold_dependency_ids) & set(context_ids)) / len(set(gold_dependency_ids))
+
+
+def exception_recall(
+    gold_dependency_ids: Sequence[str], context_ids: Sequence[str], decided_by_exception: bool
+) -> float | None:
+    """dependency_closure_recall restricted to decided_by_exception cases. None for any other case."""
+    if not decided_by_exception:
+        return None
+    return dependency_closure_recall(gold_dependency_ids, context_ids)
+
+
+FAILURE_CATEGORIES: tuple[str, ...] = (
+    "missing_primary",
+    "missing_definition",
+    "missing_exception",
+    "missing_table",
+    "misread",
+)
+
+
+def classify_failure(
+    gold_clause_ids: Sequence[str],
+    gold_dependency_ids: Sequence[str],
+    dependency_clause_types: dict[str, str],
+    decided_by_exception: bool,
+    context_ids: Sequence[str],
+) -> str:
+    """Failure taxonomy for one wrong verdict, first matching rule wins:
+    missing_primary (a gold clause is not in the context); missing_definition (a missing gold dependency is a
+    definition); missing_exception (decided_by_exception and a gold dependency is missing); missing_table (a
+    missing gold dependency is a table row); else misread (everything needed was in the context)."""
+    context = set(context_ids)
+    if any(cid not in context for cid in gold_clause_ids):
+        return "missing_primary"
+    missing = [cid for cid in gold_dependency_ids if cid not in context]
+    if any(dependency_clause_types.get(cid) == "definition" for cid in missing):
+        return "missing_definition"
+    if decided_by_exception and missing:
+        return "missing_exception"
+    if any(dependency_clause_types.get(cid) == "table_row" for cid in missing):
+        return "missing_table"
+    return "misread"
+
+
+def via_contribution(expansions: Sequence[dict], cited_ids: Sequence[str]) -> dict[str, tuple[int, int]]:
+    """Per via type: (expansions shown, expansions cited in the kept findings)."""
+    cited = set(cited_ids)
+    out: dict[str, tuple[int, int]] = {}
+    for item in expansions:
+        shown, hits = out.get(item["via_type"], (0, 0))
+        out[item["via_type"]] = (shown + 1, hits + (1 if item["clause_id"] in cited else 0))
+    return out
+
+
 class UnsupportedFlags(BaseModel):
     """Per-case unsupported-answer flags. None means the case is outside that part's denominator."""
 
@@ -183,6 +242,15 @@ class Metrics(BaseModel):
     latency_ms: dict[str, dict[str, float | None]]
     usage: dict[str, float]
     per_category: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # E3 (setup d). Zero or None for setups a0/a, which carry no dependencies or expansions.
+    dependency_closure_recall: float | None = None
+    n_dependency_cases: int = 0
+    exception_recall: float | None = None
+    n_exception_cases: int = 0
+    verdict_accuracy_exception: float | None = None
+    tokens_added_mean: float | None = None
+    failure_taxonomy: dict[str, int] = Field(default_factory=dict)
+    via_contribution: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
@@ -202,6 +270,23 @@ def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
     row["unsupported_part1"] = flags.part1
     row["unsupported_part2"] = flags.part2
     row["unsupported_any"] = None if verdict is None else bool(flags.part1 or flags.part2)
+    context = trace.context_clause_ids
+    row["dep_recall"] = dependency_closure_recall(trace.gold.gold_dependency_ids, context)
+    row["exc_recall"] = exception_recall(trace.gold.gold_dependency_ids, context, trace.gold.decided_by_exception)
+    row["decided_by_exception"] = trace.gold.decided_by_exception
+    row["expansion_tokens"] = trace.expansion_tokens
+    row["wrong"] = (
+        classify_failure(
+            gold,
+            trace.gold.gold_dependency_ids,
+            trace.dependency_clause_types,
+            trace.gold.decided_by_exception,
+            context,
+        )
+        if verdict is not None and trace.gold.gold_verdict is not None and verdict != trace.gold.gold_verdict
+        else None
+    )
+    row["via"] = via_contribution([e.model_dump(mode="json") for e in trace.expansions], cited)
     return row
 
 
@@ -232,7 +317,35 @@ def _summarize(traces: Sequence[CaseTrace], settings: Settings) -> dict[str, Any
             for stage, values in stage_lists.items()
         },
         "usage": usage_totals((c.meta for t in traces for c in t.llm_calls), settings),
+        "dependency_closure_recall": mean(r["dep_recall"] for r in rows),
+        "n_dependency_cases": sum(1 for r in rows if r["dep_recall"] is not None),
+        "exception_recall": mean(r["exc_recall"] for r in rows),
+        "n_exception_cases": sum(1 for r in rows if r["exc_recall"] is not None),
+        "verdict_accuracy_exception": verdict_accuracy(
+            [r["verdict_pair"] for r in scored if r["decided_by_exception"]]
+        ),
+        "tokens_added_mean": mean(float(r["expansion_tokens"]) for r in rows),
+        "failure_taxonomy": _taxonomy([r["wrong"] for r in scored]),
+        "via_contribution": _via_totals([r["via"] for r in rows]),
     }
+
+
+def _taxonomy(labels: Sequence[str | None]) -> dict[str, int]:
+    counts = {category: 0 for category in FAILURE_CATEGORIES}
+    for label in labels:
+        if label is not None:
+            counts[label] += 1
+    return counts
+
+
+def _via_totals(per_case: Sequence[dict[str, tuple[int, int]]]) -> dict[str, dict[str, int]]:
+    totals: dict[str, dict[str, int]] = {}
+    for case in per_case:
+        for via_type, (shown, cited) in case.items():
+            entry = totals.setdefault(via_type, {"shown": 0, "cited": 0})
+            entry["shown"] += shown
+            entry["cited"] += cited
+    return totals
 
 
 def compute_metrics(traces: Sequence[CaseTrace], settings: Settings) -> Metrics:

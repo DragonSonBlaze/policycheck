@@ -1,0 +1,32 @@
+{
+  "facts": {
+    "age": 62,
+    "sex": "male",
+    "procedure_or_diagnosis": "knee replacement",
+    "planned": null,
+    "months_since_policy_start": 18,
+    "pre_existing_conditions": [],
+    "ped_declared": null,
+    "room_type": "private",
+    "room_rent_per_day_inr": 7000,
+    "sum_insured_inr": 500000,
+    "hospital_city": null,
+    "network_hospital": null,
+    "total_bill_inr": null,
+    "other_facts": []
+  },
+  "facets": [
+    {
+      "facet_type": "specific_waiting",
+      "query": "specific waiting period for joint replacement surgery, knee or hip replacement, months from policy start"
+    },
+    {
+      "facet_type": "room_rent",
+      "query": "room rent limit per day as a percentage of sum insured, proportionate deduction when a higher room category is taken"
+    },
+    {
+      "facet_type": "pre_existing",
+      "query": "pre-existing disease waiting period, months before cover applies to pre-existing conditions"
+    }
+  ]
+}

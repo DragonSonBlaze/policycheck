@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from policycheck.answer.context import ClauseRow
 from policycheck.answer.verdict import VerdictRun
+from policycheck.retrieve.expand import Expansion, InlineNote
 from policycheck.retrieve.pipeline import RetrievalResult
 
 TOP_SHOWN = 10
@@ -37,6 +40,28 @@ def render_retrieval(result: RetrievalResult, clauses: dict[str, ClauseRow]) -> 
         clause = clauses.get(item.clause_id)
         heading = clause.heading if clause is not None else "(not in clause table)"
         lines.append(f"  {item.rank:>2}. {item.clause_id} | {_pages(clause)} | {heading}")
+    return "\n".join(lines)
+
+
+def render_expansions(
+    expansions: Sequence[Expansion],
+    clauses: dict[str, ClauseRow],
+    inline_notes: Sequence[InlineNote] = (),
+) -> str:
+    """Setup d: each clause added by dependency closure, with the via chain and evidence; then the inline
+    exceptions of primary clauses (reported, not expanded)."""
+    total = sum(e.tokens for e in expansions)
+    lines = [f"Expansions (setup d): {len(expansions)} added, {total} tokens"]
+    if not expansions:
+        lines.append("  none")
+    for e in expansions:
+        clause = clauses.get(e.clause_id)
+        heading = clause.heading if clause is not None else "(not in clause table)"
+        lines.append(f"  + {e.clause_id} | {_pages(clause)} | {heading}")
+        lines.append(f"      via {e.via_label()} | hop {e.hop} | score {e.score:.3f} | rel {e.rel:.2f}")
+        lines.append(f'      evidence: "{e.evidence[:240]}"')
+    for note in inline_notes:
+        lines.append(f"  ! {note.label()}")
     return "\n".join(lines)
 
 

@@ -20,6 +20,36 @@ retrieval:
 chunk:
   max_tokens: 400
 
+# E3 setup d: dependency-closed expansion over the clause graph (docs/LINKING.md, Retrieval).
+# Ablations: use_in_edges: false, or narrow types_enabled (e.g. [REFERS_TO] for "c + REFERS_TO").
+expansion:
+  max_clauses: 8
+  max_tokens: 3000
+  must_include_max: 3
+  weak_types: [REFERS_TO, LIMITED_BY_TABLE, USES_DEFINITION]
+  weak_min_rel: 0.2
+  second_hop_types: [OVERRIDES, EXCEPTION_OF]
+  # Per-type caps inside the budget (0 = off). OVERRIDES, EXCEPTION_OF and SUBJECT_TO are uncapped.
+  type_caps:
+    USES_DEFINITION: 3
+    PARENT_CONTEXT: 1
+    HAS_NOTE: 2
+    LIMITED_BY_TABLE: 3
+    REFERS_TO: 3
+    SUMMARISED_BY: 0
+  use_in_edges: true
+  types_enabled: [OVERRIDES, EXCEPTION_OF, SUBJECT_TO, USES_DEFINITION, HAS_NOTE, PARENT_CONTEXT, LIMITED_BY_TABLE, REFERS_TO, SUMMARISED_BY]
+  weights:
+    OVERRIDES: 1.0
+    EXCEPTION_OF: 1.0
+    SUBJECT_TO: 0.9
+    USES_DEFINITION: 0.8
+    HAS_NOTE: 0.7
+    REFERS_TO: 0.6
+    LIMITED_BY_TABLE: 0.6
+    PARENT_CONTEXT: 0.4
+    SUMMARISED_BY: 0.2
+
 paths:
   raw: data/raw
   processed: data/processed

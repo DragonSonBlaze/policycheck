@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 from typing import Literal
 
 from pydantic import BaseModel
@@ -57,15 +58,26 @@ class VerdictRun(BaseModel):
     meta: CallMeta
 
 
-def clause_block(clause: ClauseRow) -> str:
-    """One context block: the id and the exact clause text, nothing else."""
-    return f'<clause id="{clause.clause_id}">\n{clause.text}\n</clause>'
+def clause_block(clause: ClauseRow, dependency_tags: bool = False) -> str:
+    """One context block: the id and the exact clause text. With dependency_tags (setup d) also the via attribute
+    of an expansion, its evidence sentence, and inline_exception="true" for clauses with an inline exception cue."""
+    attrs = [f'id="{clause.clause_id}"']
+    if dependency_tags:
+        if clause.via is not None:
+            attrs.append(f'via="{escape(clause.via, quote=True)}"')
+        if clause.evidence is not None:
+            attrs.append(f'evidence="{escape(clause.evidence, quote=True)}"')
+        if clause.has_inline_exception:
+            attrs.append('inline_exception="true"')
+    return f"<clause {' '.join(attrs)}>\n{clause.text}\n</clause>"
 
 
-def build_verdict_user_prompt(scenario: str, facts: Facts | None, clauses: list[ClauseRow]) -> str:
-    """User message: the claim, the facts JSON (when available), then one block per clause."""
+def build_verdict_user_prompt(
+    scenario: str, facts: Facts | None, clauses: list[ClauseRow], dependency_tags: bool = False
+) -> str:
+    """User message: the claim, the facts JSON (when available), then one block per clause (primary first)."""
     facts_text = facts.model_dump_json(indent=2) if facts is not None else "not available (setup a0)"
-    blocks = "\n\n".join(clause_block(c) for c in clauses)
+    blocks = "\n\n".join(clause_block(c, dependency_tags) for c in clauses)
     return (
         "Claim described by the user:\n"
         f"{scenario}\n\n"
@@ -86,9 +98,11 @@ def drop_unsupported_findings(
     return output.model_copy(update={"findings": kept}), dropped
 
 
-def run_verdict(scenario: str, facts: Facts | None, clauses: list[ClauseRow]) -> VerdictRun:
-    """One structured verdict call over the given clauses (already limited to final_k by the caller)."""
-    user = build_verdict_user_prompt(scenario, facts, clauses)
+def run_verdict(
+    scenario: str, facts: Facts | None, clauses: list[ClauseRow], dependency_tags: bool = False
+) -> VerdictRun:
+    """One structured verdict call over the given clauses (primary clauses first, then setup-d expansions)."""
+    user = build_verdict_user_prompt(scenario, facts, clauses, dependency_tags)
     raw, meta = call_structured(
         "verdict",
         load_prompt("verdict"),

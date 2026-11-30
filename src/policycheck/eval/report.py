@@ -44,6 +44,15 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
         if info is None or not info.get("n"):
             continue
         rows.append((f"latency {stage} p50 / p95 (ms, n={int(info['n'])})", f"{ms(info['p50'])} / {ms(info['p95'])}"))
+    if metrics.n_dependency_cases or metrics.via_contribution:
+        rows.append(("dependency-closure recall", pct(metrics.dependency_closure_recall)))
+        rows.append((f"exception recall (n={metrics.n_exception_cases})", pct(metrics.exception_recall)))
+        rows.append(("verdict accuracy, decided-by-exception cases", pct(metrics.verdict_accuracy_exception)))
+        rows.append(
+            ("expansion tokens per case (mean)", "n/a" if metrics.tokens_added_mean is None else f"{metrics.tokens_added_mean:.0f}")
+        )
+        taxonomy = ", ".join(f"{name} {count}" for name, count in metrics.failure_taxonomy.items())
+        rows.append(("failure taxonomy (wrong verdicts)", taxonomy or "none"))
     rows.append(("LLM input tokens", f"{int(metrics.usage['input_tokens'])}"))
     rows.append(("LLM output tokens", f"{int(metrics.usage['output_tokens'])}"))
     rows.append(("LLM cache-read tokens", f"{int(metrics.usage['cache_read_tokens'])}"))
@@ -54,6 +63,17 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
 def metric_table(metrics: Metrics) -> str:
     lines = ["| metric | value |", "|---|---|"]
     lines += [f"| {label} | {value} |" for label, value in metric_rows(metrics)]
+    return "\n".join(lines)
+
+
+def via_table(metrics: Metrics) -> str:
+    """Per via type: expansions shown to the verdict model and how many were cited in the kept findings."""
+    if not metrics.via_contribution:
+        return "_No expansions in this run (setups a0 and a add none)._"
+    lines = ["| via type | expansions shown | cited in findings | cited share |", "|---|---|---|---|"]
+    for via_type, counts in sorted(metrics.via_contribution.items()):
+        share = counts["cited"] / counts["shown"] if counts["shown"] else None
+        lines.append(f"| {via_type} | {counts['shown']} | {counts['cited']} | {pct(share)} |")
     return "\n".join(lines)
 
 
@@ -139,6 +159,10 @@ def render_summary(
         "## Per category",
         "",
         category_table(metrics),
+        "",
+        "## Expansion contribution (setup d)",
+        "",
+        via_table(metrics),
         "",
         "## Verdict confusion matrix",
         "",

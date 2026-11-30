@@ -1,0 +1,24 @@
+{
+  "facts": {
+    "age": null,
+    "sex": null,
+    "procedure_or_diagnosis": null,
+    "planned": null,
+    "months_since_policy_start": null,
+    "pre_existing_conditions": [],
+    "ped_declared": null,
+    "room_type": null,
+    "room_rent_per_day_inr": null,
+    "sum_insured_inr": null,
+    "hospital_city": null,
+    "network_hospital": null,
+    "total_bill_inr": null,
+    "other_facts": ["Non-medical expenses claimed under the Protect Benefit"]
+  },
+  "facets": [
+    {
+      "facet_type": "exclusion",
+      "query": "specific exclusions list non-medical items excluded"
+    }
+  ]
+}

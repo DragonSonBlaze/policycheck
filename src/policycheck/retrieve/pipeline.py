@@ -1,26 +1,32 @@
-"""S8: retrieval pipeline for setups a0 (raw scenario, no LLM) and a (LLM facets, dense per facet, merge)."""
+"""S8: retrieval pipeline for setups a0 (raw scenario, no LLM), a (LLM facets, dense per facet, merge) and
+d (setup a, then E3 dependency-closed expansion over the final_k primary clauses)."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel, Field
 
+from policycheck.answer.context import fetch_clauses
 from policycheck.config import Settings, load_settings
 from policycheck.index.db import connect
-from policycheck.index.embed import embed_query
+from policycheck.index.embed import embed_query, get_model
 from policycheck.llm.client import CallMeta
 from policycheck.retrieve.dense import ClauseHit, search_dense
-from policycheck.retrieve.facets import Facet, Facts, extract_facets
+from policycheck.index.graph import Graph, load_graph
+from policycheck.retrieve.expand import Expansion, InlineNote, expand, inline_exception_notes
+from policycheck.retrieve.facets import Facet, Facts, FacetOutput, extract_facets
 from policycheck.retrieve.merge import RankedClause, round_robin_merge
 
-Setup = Literal["a0", "a"]
-SETUPS: tuple[Setup, ...] = ("a0", "a")
+Setup = Literal["a0", "a", "d"]
+SETUPS: tuple[Setup, ...] = ("a0", "a", "d")
 
 
 class RetrievalResult(BaseModel):
@@ -33,6 +39,9 @@ class RetrievalResult(BaseModel):
     per_facet: dict[str, list[str]]
     timings_ms: dict[str, float]
     llm_meta: list[CallMeta] = Field(default_factory=list)
+    expansions: list[Expansion] = Field(default_factory=list)
+    expansion_tokens: int = 0
+    inline_notes: list[InlineNote] = Field(default_factory=list)
 
 
 @contextmanager
@@ -53,6 +62,67 @@ def _elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 1)
 
 
+def load_facets_file(path: Path) -> FacetOutput:
+    """Facts and facets written by hand (or saved from an earlier facets call), read instead of the LLM call."""
+    return FacetOutput.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _as_array(value: Any) -> np.ndarray:
+    """A pgvector value as a float32 vector (pgvector's Vector type, or anything array-like)."""
+    if hasattr(value, "to_numpy"):
+        value = value.to_numpy()
+    return np.asarray(value, dtype=np.float32)
+
+
+def _chunk_embeddings(db: psycopg.Connection, clause_id: str, cache: dict[str, np.ndarray]) -> np.ndarray:
+    if clause_id not in cache:
+        rows = db.execute("select embedding from chunk where clause_id = %s", (clause_id,)).fetchall()
+        vectors = [_as_array(r[0]) for r in rows]
+        cache[clause_id] = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+    return cache[clause_id]
+
+
+def _relevance_fn(
+    db: psycopg.Connection, query_vectors: dict[str, np.ndarray]
+) -> Callable[[str, str], float]:
+    """Raw relevance: the max cosine over the clause's chunks. expand() normalises it per case (min-max); the
+    reranker replaces this in V2."""
+    cache: dict[str, np.ndarray] = {}
+
+    def rel(query: str, clause_id: str) -> float:
+        matrix = _chunk_embeddings(db, clause_id, cache)
+        if matrix.size == 0:
+            return -1.0
+        return float(np.max(matrix @ query_vectors[query]))
+
+    return rel
+
+
+def _clause_types(db: psycopg.Connection, policy_id: str) -> dict[str, str]:
+    """clause_type of every clause of the policy (used to block USES_DEFINITION out of definitions)."""
+    rows = db.execute("select clause_id, clause_type from clause where policy_id = %s", (policy_id,)).fetchall()
+    return {str(cid): str(ctype) for cid, ctype in rows}
+
+
+def _token_fn(db: psycopg.Connection, settings: Settings, embed_model: Any | None) -> Callable[[str], int]:
+    """Tokens of a clause's text with the embedding model's own tokenizer (bge), cached per clause."""
+    encoder = embed_model if embed_model is not None else get_model(settings)
+    tokenizer = getattr(encoder, "tokenizer", None)
+    cache: dict[str, int] = {}
+
+    def count(clause_id: str) -> int:
+        if clause_id not in cache:
+            row = fetch_clauses(db, [clause_id]).get(clause_id)
+            text = row.text if row is not None else ""
+            if tokenizer is not None:
+                cache[clause_id] = len(tokenizer.encode(text, add_special_tokens=False))
+            else:
+                cache[clause_id] = int(len(text.split()) * 1.3)
+        return cache[clause_id]
+
+    return count
+
+
 def retrieve(
     scenario: str,
     policy_id: str,
@@ -60,14 +130,19 @@ def retrieve(
     settings: Settings | None = None,
     conn: psycopg.Connection | None = None,
     embed_model: Any | None = None,
+    facets_override: FacetOutput | None = None,
 ) -> RetrievalResult:
     """Run one retrieval setup for a claim scenario against one policy.
 
     a0: the raw scenario is the single dense query. No LLM call.
     a : the facets LLM call yields facts and queries; each query is searched densely; results are merged.
+    d : setup a, then dependency-closed expansion of the final_k primary clauses over the clause graph.
+    facets_override replaces the facets LLM call (a and d only); used by `ask --facets-file`.
     """
     if setup not in SETUPS:
         raise ValueError(f"unknown setup {setup!r}; expected one of {SETUPS}")
+    if facets_override is not None and setup == "a0":
+        raise ValueError("facets are used by setups a and d only, not a0")
     cfg = settings or load_settings()
     total_started = time.perf_counter()
     timings: dict[str, float] = {"facets": 0.0, "embed": 0.0, "search": 0.0, "merge": 0.0}
@@ -79,10 +154,13 @@ def retrieve(
     if setup == "a0":
         queries = [scenario]
     else:
-        started = time.perf_counter()
-        output, meta = extract_facets(scenario)
-        timings["facets"] = _elapsed_ms(started)
-        llm_meta.append(meta)
+        if facets_override is not None:
+            output = facets_override
+        else:
+            started = time.perf_counter()
+            output, meta = extract_facets(scenario)
+            timings["facets"] = _elapsed_ms(started)
+            llm_meta.append(meta)
         facts = output.facts
         facets = output.facets[: cfg.retrieval.max_facets]
         if not facets:
@@ -90,20 +168,49 @@ def retrieve(
         queries = [f.query for f in facets]
 
     per_facet_hits: dict[str, list[ClauseHit]] = {}
+    query_vectors: dict[str, np.ndarray] = {}
+    expansions: list[Expansion] = []
+    expansion_tokens = 0
+    inline_notes: list[InlineNote] = []
     with _open_connection(cfg, conn) as db:
         for query in queries:
             started = time.perf_counter()
             vector = embed_query(query, cfg, model=embed_model)
             timings["embed"] += _elapsed_ms(started)
+            query_vectors[query] = vector
 
             started = time.perf_counter()
             hits = search_dense(db, vector, policy_id, cfg.retrieval.pool_k)
             timings["search"] += _elapsed_ms(started)
             per_facet_hits[query] = hits
 
-    started = time.perf_counter()
-    ranked = round_robin_merge(per_facet_hits, cfg.retrieval.pool_k)
-    timings["merge"] = _elapsed_ms(started)
+        started = time.perf_counter()
+        ranked = round_robin_merge(per_facet_hits, cfg.retrieval.pool_k)
+        timings["merge"] = _elapsed_ms(started)
+
+        if setup == "d":
+            started = time.perf_counter()
+            primary = [item.clause_id for item in ranked[: cfg.retrieval.final_k]]
+            graph: Graph = load_graph(db, policy_id)
+            token_count = _token_fn(db, cfg, embed_model)
+            expansions = expand(
+                primary,
+                graph,
+                queries,
+                cfg.expansion,
+                relevance=_relevance_fn(db, query_vectors),
+                token_count=token_count,
+                clause_types=_clause_types(db, policy_id),
+            )
+            primary_rows = fetch_clauses(db, primary)
+            inline_notes = inline_exception_notes(
+                primary,
+                {cid: row.text for cid, row in primary_rows.items()},
+                {cid: row.has_inline_exception for cid, row in primary_rows.items()},
+            )
+            expansion_tokens = sum(e.tokens for e in expansions)
+            timings["expand"] = _elapsed_ms(started)
+
     timings["total"] = _elapsed_ms(total_started)
     for key in ("embed", "search"):
         timings[key] = round(timings[key], 1)
@@ -116,5 +223,7 @@ def retrieve(
         per_facet={q: [h.clause_id for h in hits] for q, hits in per_facet_hits.items()},
         timings_ms=timings,
         llm_meta=llm_meta,
+        expansions=expansions,
+        expansion_tokens=expansion_tokens,
+        inline_notes=inline_notes,
     )
-

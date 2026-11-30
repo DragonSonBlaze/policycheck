@@ -681,3 +681,168 @@ SKIPPED/DEVIATIONS:
 - Setup a was not run live (no API key); its path is covered by mocked tests.
 
 QUESTIONS: none
+
+## STEP E1: clause dependency graph (deterministic build)
+
+STEP: E1
+DONE:
+- `src/policycheck/ingest/link.py`: `Edge` model, `classify_cue`, `split_sentences`, rule pass (cue + explicit clause ref -> typed edge; plain ref -> REFERS_TO; cue without one -> unresolved cue), structure pass (HAS_NOTE, LIMITED_BY_TABLE, SUMMARISED_BY), term pass (USES_DEFINITION, in-degree), `build_graph`, `render_edge_report`. Reuses `normalize_key`, `clause_keys`, `write_clauses` and the refs already in `clause.refs_raw` from `ingest/refs.py`; nothing re-resolved.
+- `policycheck ingest link` in `src/policycheck/cli.py`. Outputs: `data/processed/edges.jsonl` (3888), `unresolved_cues.jsonl` (423), `clause_indegree.json`, `edge_report.md`, and `clauses.jsonl` with `has_inline_exception` only.
+- `src/policycheck/ingest/segment.py`: `Clause.has_inline_exception: bool = False`.
+- `src/policycheck/index/schema.sql`, `db.py`, `load.py`: `clause_edge` table (type and method checks, src<>dst, indexes on src and dst), `clause.has_inline_exception` column, edges loaded by `index --rebuild`.
+- `src/policycheck/index/graph.py`: `Graph`, `load_graph(conn, policy_id)`, `out_edges`, `in_edges`, `indegree`.
+- `src/policycheck/eval/cases.py`: `gold_dependency_ids`, `decided_by_exception`, `failure_hint`; validator checks dependency ids exist, belong to the policy, do not repeat gold clauses, and are not duplicated; drafts keep them empty.
+- Tests: `tests/test_link.py` (new, 1 db test), `tests/test_eval_cases.py` (dependency cases).
+
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 251 passed, 3 deselected (live). PASS
+- clauses.jsonl: 3041 before and after; every field except has_inline_exception identical. PASS
+- Edge check on edges.jsonl: 0 missing endpoints, 0 cross-policy, 0 self, 0 duplicate (src,dst,type), 8 types present. PASS
+- HDFC B.2.3 -> C.2 OVERRIDES present in edges.jsonl and in clause_edge. PASS
+- `index --rebuild`: clause_edge 3888 = edges.jsonl; clause 3041; chunk 3152; term_index 420; unresolved_ref 24; exit 0. PASS
+
+NUMBERS:
+- Edges by type: USES_DEFINITION 2294, HAS_NOTE 1195, SUMMARISED_BY 193, LIMITED_BY_TABLE 93, REFERS_TO 81, SUBJECT_TO 17, OVERRIDES 11, EXCEPTION_OF 4.
+- Unresolved cue sentences: 423. Clauses with has_inline_exception: 305.
+- Cue sentences with an explicit resolved clause reference: 17.
+
+SKIPPED/DEVIATIONS:
+- Cue edges use only explicit clause references (R1-R3). A cue sentence whose only resolved reference is a defined term (R4) is an unresolved cue, not an edge. Otherwise "Notwithstanding ... Insured Person" became OVERRIDES to a definition.
+- R1 does not match hyphenated section forms such as "Section B-2.9" (refs.py, not changed; flagged for a later fix).
+- HAS_NOTE follows the parent rule literally (any child of a parent with >=80 chars of body text, cap 3 per source), so it is numerous (1195).
+- `method` is limited to rule | structure | term for now; E2 adds llm.
+
+QUESTIONS: none
+
+## STEP E1-FIX: hyphenated section refs, PARENT_CONTEXT, true-note HAS_NOTE
+
+STEP: E1-FIX
+DONE:
+- `src/policycheck/ingest/refs.py`: R1 accepts a letter with "." or "-" ("B-1.1" -> key "B.1.1"); the match stops before "(". `normalize_key` reads "B-1" as "B.1". Tests in `tests/test_refs.py`.
+- `src/policycheck/ingest/link.py`: new edge type PARENT_CONTEXT (parent clause with >= 80 characters of body, weight 0.4 for E3). HAS_NOTE only for note headings: Note(s), Special Condition(s), Proportionate Deduction, or a bare "Condition(s)" (<= 3 words); "Condition Precedent..." is never a note. Tests in `tests/test_link.py`.
+- `src/policycheck/index/schema.sql`: PARENT_CONTEXT added to the type check; the constraint is dropped and recreated on each rebuild so an existing table picks it up.
+
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 256 passed, 3 deselected (live). PASS
+- `ingest refs`: GATE PASS. Overall wording R1+R2 92.4% (of 132) -> 91.2% (of 159). HDFC 100% (of 15) -> 90.5% (of 42). Unresolved refs 24 -> 28.
+- `index --rebuild`: clause_edge 3375 = edges.jsonl per type. PASS
+
+NUMBERS (before -> after):
+- USES_DEFINITION 2294 -> 2294; HAS_NOTE 1195 -> 66; PARENT_CONTEXT 0 -> 591; LIMITED_BY_TABLE 93 -> 93; REFERS_TO 81 -> 102; SUMMARISED_BY 193 -> 193; SUBJECT_TO 17 -> 19; OVERRIDES 11 -> 11; EXCEPTION_OF 4 -> 6. Total 3888 -> 3375.
+- Unresolved cue sentences: 423 -> 418. Clauses with has_inline_exception: 305 -> 303.
+- HAS_NOTE targets "Condition Precedent": 0.
+
+SKIPPED/DEVIATIONS:
+- Still unresolved hyphen refs: "Section B-2.9" (HDFC, 3x) and "Section E-1" (HDFC, 1x) point to clauses not present in the segmented wording.
+- Concern, not changed: the sibling rule links every clause under one parent to a note sibling (e.g. "Fraud" and "AYUSH Hospital" -> "Note: 1.1 Note i. PROPORTIONATE PAYMENT CLAUSE", a room-rent note). Cap 3 per source limits it, but these are noisy. A note should probably attach only to clauses it names; decide before E3.
+- HAS_NOTE targets are not parent-child in the note sense: the parent is used only when its own heading is a note heading.
+
+QUESTIONS: Should a sibling note attach to every sibling under its parent (current) or only to clauses it refers to?
+
+## STEP E1-FIX2: sibling notes attach only to relevant clauses
+
+STEP: E1-FIX2
+DONE:
+- `src/policycheck/ingest/link.py`: a sibling note attaches to a clause only when (ii) the clause immediately precedes the note in document order, or (i) the note names the clause's section number, or the clause's title (first 4 heading words) shares a content word with the note. Content words: >= 4 letters, minus stopwords and generic words (policy, insured, person, company, cover, benefit, expenses, claim, hospital*, admission, medical, ...). A note-headed parent attaches to its children only under (i).
+- Tests in `tests/test_link.py`: "Fraud" sibling gets no edge; "Room Rent" gets the proportionate-payment note; a sibling named by section number gets the note.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 256 passed at this step (before E2 tests).
+- `index --rebuild`: clause_edge 3317 = edges.jsonl per type.
+NUMBERS:
+- HAS_NOTE 66 -> 8 (before this fix: 1195 at E1, 66 after E1-FIX; 31 with the first version of this fix, 20 with the title rule, 8 with domain generic words). PARENT_CONTEXT 591. Total edges 3317.
+- The 8 HAS_NOTE edges: "Room Rent", "Emergency Care", "In-Patient Care", "ICU", "ICU Charges", "Network Provider", "In-patient Hospitalisation" (all to the UIIC note A.1.1), "Simpler version" (ABHI).
+DEVIATIONS:
+- Generic words are extended with hospital/hospitalisation/admission/admitted/medical (domain words in most wordings), and clause titles use the first 4 heading words, because definition headings carry body text.
+- Parent-child note rule: applied as (i) only.
+
+## STEP E2: LLM exception pass and edge QA tools
+
+STEP: E2
+DONE:
+- `src/policycheck/ingest/link_llm.py`: candidate builder (exclusions, same-section benefits and conditions, heading noun overlap; ranked by shared nouns then same section; max 12); `ExceptionLink`; `run_link_llm` (role facets, call_structured; accepts target in candidates, not self, confidence >= 0.7; method llm); `dry_run` (counts, candidates, estimate through `estimate_cost` with the facets price; no call); `append_edges` (dedupe on src,dst,type).
+- `src/policycheck/llm/prompts/link_exception.md`: the system prompt from the plan.
+- `src/policycheck/ingest/edge_qa.py`: stats table (type x method), reproducible sample, edge_qa_<type>.csv with empty `correct`, precision from filled CSVs, clause in/out view.
+- `src/policycheck/cli.py`: `ingest link-llm [--limit] [--dry-run] [--apply]`; `edges stats|sample|precision|show`.
+- `src/policycheck/ingest/link.py`: Method adds "llm"; schema method check adds "llm" (constraint recreated on rebuild).
+- Tests: `tests/test_link_llm.py` (fake call only), `tests/test_edge_qa.py`.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 273 passed, 3 deselected (live). PASS
+- No API call anywhere: the LLM pass is only run with --dry-run; tests replace call_structured. PASS
+NUMBERS:
+- Dry run (no call): 418 sentences; candidates mean 12.0, max 12; est. input 692,947 tokens; output 33,440; est. cost $0.0860 (claude-haiku-5-5, input at full price).
+- `edges stats`: OVERRIDES 11, EXCEPTION_OF 6, SUBJECT_TO 19, USES_DEFINITION 2294, HAS_NOTE 8, PARENT_CONTEXT 591, LIMITED_BY_TABLE 93, REFERS_TO 102, SUMMARISED_BY 193; total 3317 (all method rule, structure or term).
+DEVIATIONS:
+- Dry-run cost counts input at full price (prompt caching not counted), so it is an upper bound on input cost.
+- Output tokens are estimated at 80 per call.
+- Edges use `llm` method only after `--apply`; proposed edges go to edges_llm_proposed.jsonl by default.
+LIVE COMMANDS FOR MANAV (not run here):
+- `uv run policycheck ingest link-llm --dry-run`
+- `uv run policycheck ingest link-llm --limit 20` (writes edges_llm_proposed.jsonl)
+- `uv run policycheck ingest link-llm --apply` (after review; then `uv run policycheck index --rebuild`)
+- `uv run policycheck edges sample --type EXCEPTION_OF --n 20`, fill `correct` with y/n, then `uv run policycheck edges precision`
+QUESTIONS: none
+
+## STEP E3 (incl. Part 0)
+
+STEP: E3 (with Part 0 reference fixes)
+DONE:
+- Part 0, `src/policycheck/ingest/refs.py`: `extract_name` (parenthesised name or dash/colon name, up to 6 words, stops at punctuation; "(k)" is not a name); `name_anchor` (rapidfuzz token_set_ratio >= 85 against the clause heading; key candidates first, then all wording clauses of the policy); `_is_exact` (exact printed number beats group-alias keys); both wired into `resolve_section` before the tie-break chain.
+- Part 0 tests in `tests/test_refs.py`: (a) B.1 "Base Coverage" beats B.g2.1 "Travel Expenses"; (b) C.g3.3 "Specific Exclusions" beats C.2 "Standard Exclusions"; name search without a key match; exact-first without a name; name extraction.
+- `src/policycheck/retrieve/expand.py`: candidates (out-edges, in-edges of OVERRIDES/EXCEPTION_OF into primaries, 2nd hop on OVERRIDES/EXCEPTION_OF/USES_DEFINITION), score = w * 1/log2(2+indegree) * (0.5 + 0.5 rel), must-include up to 3, budget by clause count and bge tokens, weak-type drop, `Expansion` model with via/evidence.
+- `config.py` + `config.yaml`: `expansion:` section (weights incl. PARENT_CONTEXT 0.4, budgets, toggles use_in_edges / types_enabled).
+- `retrieve/pipeline.py`: setup d (a + expansion over final_k primaries); `facets_override` and `load_facets_file`; rel = (max cosine over chunks + 1)/2; tokens from the bge tokenizer.
+- `answer/context.py` (`context_rows`, ClauseRow via/evidence/has_inline_exception), `answer/verdict.py` (via/evidence/inline_exception attributes in setup d only), `llm/prompts/verdict.md` (dependency rule).
+- `eval/trace.py`, `eval/runner.py` (setup d, dependency types), `eval/metrics.py` (dependency_closure_recall, exception_recall, verdict_accuracy_exception, tokens_added_mean, classify_failure taxonomy, via_contribution), `eval/report.py` (rows + "Expansion contribution" table).
+- `cli.py`: `ask --setup d` (expansions printed before verdict), `--facets-file`; `render.py` `render_expansions`.
+- `data/cases/demo_facets_knee.json` (3 facets, knee scenario facts).
+- Tests: tests/test_expand.py (18), tests/test_context_expansion.py, tests/test_eval_metrics_e3.py, tests/test_retrieve_pipeline.py, tests/test_eval_runner_d.py.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 318 passed, 3 deselected (live). PASS
+- `uv run policycheck edges show hdfc-optima-secure:wording:B.2.3`: OVERRIDES [rule] -> C > C.g3.3 :: Specific Exclusions; REFERS_TO [rule] -> B > B.1 :: Base Coverage. PASS
+- setup a0 retrieval output (4 scenarios, ranked ids, scores, per-facet) byte-identical before and after E3 (scratchpad baseline_a0). PASS
+- No LLM call anywhere: facets and verdict are mocked in tests; the demo uses --retrieval-only with --facets-file. PASS
+NUMBERS:
+- `ingest refs` gate: PASS. WORDING R1+R2: abhi 96.1% (of 76), bajaj 100.0% (of 18), hdfc 90.5% (of 42), icici 100.0% (of 5), tata 71.4% (of 21), uiic 0.0% (of 0); overall 92.0%.
+- `ingest link` edges (was E2): OVERRIDES 11 (11), EXCEPTION_OF 7 (6), SUBJECT_TO 17 (19), USES_DEFINITION 2294 (2294), HAS_NOTE 8 (8), PARENT_CONTEXT 591 (591), LIMITED_BY_TABLE 93 (93), REFERS_TO 97 (102), SUMMARISED_BY 193 (193); total 3311 (3317).
+- Demo knee case (retrieval-only, facets file): 8 expansions, 811 tokens; no must-include edge (none of the 5 primaries has an OVERRIDES or EXCEPTION_OF edge). Expansion timings: expand 17.8 ms.
+DEVIATIONS:
+- The verdict system prompt for a0/a now also contains the dependency paragraph (verdict.md is one prompt; an existing test asserts the system prompt equals the whole file). Verdict cache keys for a0/a change once; no clause carries a via tag in those setups, so behaviour should be unchanged. Live a0/a verdicts will re-bill once.
+- rel uses (max cosine + 1)/2 as specified; bge cosines cluster, so rel is 0.65-0.8 in practice and weak-type drops rarely fire. A reranker (V2) should replace it.
+- Hop-2 candidates name a hop-1 clause as via; that clause is not always in the context (e.g. A.g2.20 via A.g2.22), so the via attribute can point outside the prompt.
+- Changed edge counts vs E2 come from the name-anchor retargeting; only B.2.3 was hand-checked, the other changed edges were not audited.
+- Ablation rows are run by editing config.yaml (use_in_edges, types_enabled), not by CLI flags.
+- Not run live: `ask --setup d` and `eval --setup d` need the facets and verdict LLM calls.
+LIVE COMMANDS FOR MANAV (not run here):
+- `uv run policycheck ask --policy hdfc-optima-secure --setup d "My father is 62, admitted for knee replacement 18 months after we bought the policy, took a private room at 7000 per day, sum insured 5 lakh"`
+- `uv run policycheck eval --setup d --split dev` (then `eval compare <a run> <d run>`)
+QUESTIONS: none
+
+## STEP E3-FIX
+
+STEP: E3-FIX (expansion flood)
+DONE:
+- `retrieve/expand.py`: hop 1 = all enabled types from primaries (USES_DEFINITION never followed FROM a definition clause); hop 2 = only OVERRIDES/EXCEPTION_OF from hop-1 clauses; per-type caps (`expansion.type_caps`); rel = min-max of raw cosine over the case's candidates, per query, max over queries; rel drop now also for USES_DEFINITION; x1.3 bonus for a definition referenced by >= 2 primaries (before damping); `Expansion.path` (primary -> ... -> clause) and via_label built from it; `inline_exception_notes` for flagged primaries.
+- `config.py`/`config.yaml`: type_caps, weak_types incl. USES_DEFINITION, second_hop_types [OVERRIDES, EXCEPTION_OF].
+- `retrieve/pipeline.py`: raw cosine relevance, clause types from the policy, `RetrievalResult.inline_notes`.
+- `answer/render.py`, `cli.py`: notes printed as "! inline exception in <clause>: <sentence>".
+- `data/cases/demo_facets_protect.json` (1 facet: specific exclusions list non-medical items excluded).
+- Tests: test_expand.py (hop-2 definitions blocked, definition-source blocked, flood cap, cap-0 off, shared bonus, normalised rel, weak USES_DEFINITION drop, inline note, full path via), test_retrieve_pipeline.py (clause-type stub).
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 328 passed, 3 deselected (live). PASS
+- a0 retrieval baseline still byte-identical. PASS
+NUMBERS:
+- Knee demo: 4 expansions (3 definitions at the cap + B.1.1 via REFERS_TO), 459 tokens; was 8 expansions, 811 tokens.
+- Protect demo: C.g3.3 is primary rank 1; B.2.3 enters via OVERRIDES in-edge in the must-include slot; 4 expansions, 333 tokens.
+DEVIATIONS:
+- Excl02 "shall not be applicable for claims arising due to an Accident" is not reported: the cue patterns (E1 CUE_PATTERNS) do not match "not be applicable", and Excl02 is not flagged has_inline_exception. Notes shown are the flagged ones (Excl01, B.g4.1, C.g3.3).
+- No score floor was added: the caps alone left the knee demo at 4 of 8 slots.
+- Via path is written primary-outward; an in-edge candidate reads "OVERRIDES <primary>", with the edge direction in `direction`.
+LIVE COMMANDS FOR MANAV (not run here):
+- uv run policycheck ask --policy hdfc-optima-secure --setup d --facets-file data/cases/demo_facets_protect.json "Claim for non-medical expenses under the Protect Benefit" (needs the LLM verdict unless --retrieval-only)
+QUESTIONS: none
+
+## REVIEW FIX (E3, reviewer)
+- retrieve/expand.py: definition candidates whose in-degree is in the policy's top decile are dropped, even when several primaries share them. Hub damping alone let "Sum Insured", "Policy Schedule" and "Insured Person" fill the definition cap. Test: test_top_decile_definition_hubs_are_dropped_even_when_shared.
+- ingest/link.py: the OVERRIDES / inline-exception cue now also matches "shall/will not be applicable". HDFC Excl02 "shall not be applicable for claims arising due to an Accident" is now flagged as an inline exception.
+- Knee demo: 1 expansion (B.1.1 via REFERS_TO), plus 3 inline-exception notes. Protect demo: B.2.3 via OVERRIDES in the must-include slot, plus 2 definitions.
+- pytest: 329 passed, 3 deselected.
