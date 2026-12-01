@@ -846,3 +846,37 @@ QUESTIONS: none
 - ingest/link.py: the OVERRIDES / inline-exception cue now also matches "shall/will not be applicable". HDFC Excl02 "shall not be applicable for claims arising due to an Accident" is now flagged as an inline exception.
 - Knee demo: 1 expansion (B.1.1 via REFERS_TO), plus 3 inline-exception notes. Protect demo: B.2.3 via OVERRIDES in the must-include slot, plus 2 definitions.
 - pytest: 329 passed, 3 deselected.
+
+## STEP V2-SPARSE
+
+STEP: V2-SPARSE (sparse half of the dual index, setup b = a + BM25 fused with RRF)
+DONE:
+- `src/policycheck/index/tokenize.py`: one tokenizer for documents and queries (NFKC, lowercase, section and excl codes kept whole, hyphenated words joined, thousands separators stripped, light plural stemming, small stopword list; not, no, nor, except, unless kept).
+- `src/policycheck/index/bm25.py`: `BM25Index` (Okapi, k1 and b from config `sparse`), written out in full, no new dependency. `score`, `top`, `matched_terms`.
+- `src/policycheck/retrieve/sparse.py`: one BM25 index per policy over clauses; document text = "product | section_path | heading\n text"; cache keyed by (policy_id, corpus_version), corpus_version = hash of (clause_id, length(text)); a changed corpus drops the old index. `sparse_search(query, policy_id, k, conn, settings)`.
+- `src/policycheck/retrieve/fuse.py`: `rrf(rankings, k)`, score = sum 1/(k+rank), ties by best individual rank then clause_id.
+- `src/policycheck/retrieve/pipeline.py`: setup b (per facet: dense top pool_k and BM25 top pool_k -> RRF -> top pool_k -> round-robin merge). `expansion.base_setup: a|b` (default a) decides the base for setup d. `RetrievalResult` gains `dense_per_facet` and `sparse_per_facet` (filled for b and d-on-b only). timings_ms gets `sparse` and `fuse` only for those setups.
+- `src/policycheck/eval/trace.py`, `eval/runner.py`: `--setup b` accepted; RankEntry gets `sparse_per_facet` and `fused_per_facet` next to the dense `per_facet`.
+- `src/policycheck/eval/labelhelper.py`, `cli.py`: the keyword list is now BM25 (`bm25_candidates`, the sparse search); `keywords()` and `keyword_candidates` removed.
+- `src/policycheck/cli.py`: `ask --setup b` (with `--facets-file` as for d); new `policycheck sparse --policy P "<query>"` (top 10, scores, matched tokens, index size and build time).
+- `src/policycheck/config.py`, `config.yaml`: `sparse: {k1: 1.5, b: 0.75}`, `fusion: {rrf_k: 60}`, `expansion.base_setup: a`.
+- Tests: test_tokenize.py (each rule, must-not-change), test_bm25.py (hand-computed 3-doc example, arithmetic in the docstring), test_fuse.py (hand-computed RRF example and ties), test_sparse.py (fake DB: header, table rows, cache and invalidation), test_rank_log_b.py, test_eval_setup_b.py (mocked facets, real index, `eval compare` reads the run back), additions to test_retrieve_pipeline.py (b, base-b d, a/a0 never touch BM25) and test_label_helper.py.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 368 passed, 3 deselected (live). PASS
+- a0 and a: retrieval output unchanged (test_a_and_a0_never_touch_bm25_and_keep_their_output_shape; existing a0 recall test). PASS
+- `uv run policycheck sparse --policy hdfc-optima-secure "joint replacement waiting period"`: ran, top 10 printed (below). PASS
+NUMBERS:
+- BM25 build, cold cache, one run each (scratch script, not in repo): abhi-activ-one-max 974 clauses 260.5 ms, 3.57 MB; bajaj-health-guard 641 / 137.9 ms / 1.95 MB; hdfc-optima-secure 322 / 114.7 ms / 1.40 MB; icici-elevate 559 / 174.4 ms / 2.17 MB; tata-medicare-premier 237 / 90.1 ms / 1.22 MB; uiic-ihip 308 / 85.0 ms / 1.16 MB. All six: 862.6 ms and 11.2 MB of index memory; process peak RSS 55.7 MB.
+- Warm lookup (version check only, largest policy): 81.6 ms. Each sparse_search call runs the version query, so this cost is paid per facet per case. Not optimised.
+- Label helper, "knee replacement waiting period" on hdfc-optima-secure, top 5. Before (keyword count): A.17 Grace Period, A.29 Migration, A.34 Portability, A.40 Renewal, A.g2.30 Waiting Period. After (BM25): C.1 Waiting Periods, A.g2.30 Waiting Period definition, B.2.12 PED waiting period modification, Excl02 Specified Disease/Procedure waiting period, Excl03 30-day waiting period.
+- Knee demo, merged top 10 (retrieval-only, facets from data/cases/demo_facets_knee.json). Setup a: Excl02, A.41 Room Rent, Excl01, A.g2.30, B.g4.1, A.35, Excl03, B.1.1.1, B.g3.1, B.2.2. Setup b: Excl02, B.1.1.1, Excl01, B.g3.1, B.g4.1, Excl03, B.g4.2, A.35, B.g3.2, A.g2.5. Excl02 is rank 1 in both (dense 1; BM25 2 for facets 1 and 3). In b, B.1.1.1 Other Expenses rises 8 -> 2 (BM25 rank 1 for the room-rent facet), B.g3.1 9 -> 4, Excl03 7 -> 6. A.41 Room Rent definition falls out of the top 10 (dense 1, BM25 14 for the room-rent facet, so RRF ranks it below clauses found by both lists). A.g2.30 falls out too.
+- Clauses mentioning "joint replacement": only one in hdfc-optima-secure, C.t7r4 (a Hydrocele/Rectocele table row). It is absent from the merged top 30 in both a and b, so nothing with that wording moved up in b.
+- `policycheck sparse` on "joint replacement waiting period" top 3: C.t7r4 (matched: joint, replacement; score 13.52), C.1 Waiting Periods (9.14), A.g2.30 (8.84). Rare words outweigh "waiting" and "period", so a table row with both rare words ranks first.
+SKIPPED/DEVIATIONS:
+- Plural stemming: the spec says drop "s" when len > 4, but its own example says "days" -> "day" is fine. Implemented len > 3, so "days" -> "day" and "has", "was", "bus" stay.
+- RankEntry gained two fields (sparse_per_facet, fused_per_facet). For a and a0 they serialise as {} in traces.jsonl, so their trace bytes change by those keys. Retrieval output (ranked list, per_facet, timings keys) is unchanged and tested.
+- `sparse_search` takes optional `conn` and `settings` in addition to the spec's arguments, since it needs the DB connection and config.
+- Tests that used "b" as the example of an unknown setup now use "z" (test_cli.py x2, test_retrieve.py x1). Protected files not touched.
+- Not run: `ask --setup b` without --facets-file and any `eval --setup b` without a mocked facets call (both make the live facets call). Covered by the mocked test instead.
+- The side-by-side table was produced by a scratch script outside the repo (rank annotation via BM25 top 30 per facet), not a CLI command.
+QUESTIONS: none

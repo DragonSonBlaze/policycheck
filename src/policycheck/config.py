@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -100,6 +101,8 @@ class ExpansionConfig(BaseModel):
             "SUMMARISED_BY": 0,
         }
     )
+    # The retrieval setup that expansion (setup d) starts from: "a" (dense only) or "b" (dense + BM25, RRF).
+    base_setup: Literal["a", "b"] = "a"
     use_in_edges: bool = True
     types_enabled: list[str] = Field(default_factory=lambda: list(EXPANSION_EDGE_TYPES))
     weights: dict[str, float] = Field(
@@ -126,6 +129,19 @@ class ExpansionConfig(BaseModel):
         return value
 
 
+class SparseConfig(BaseModel):
+    """BM25 parameters (V2 sparse index): Okapi k1 and b."""
+
+    k1: float = 1.5
+    b: float = 0.75
+
+
+class FusionConfig(BaseModel):
+    """Reciprocal rank fusion of the dense and sparse lists (setup b)."""
+
+    rrf_k: int = 60
+
+
 class PathsConfig(BaseModel):
     """Workspace-relative or absolute paths."""
 
@@ -147,6 +163,8 @@ class Settings(BaseModel):
     paths: PathsConfig
     prices_per_mtok: dict[str, PriceConfig] = Field(default_factory=dict)
     expansion: ExpansionConfig = Field(default_factory=ExpansionConfig)
+    sparse: SparseConfig = Field(default_factory=SparseConfig)
+    fusion: FusionConfig = Field(default_factory=FusionConfig)
     database_url: str = DEFAULT_DATABASE_URL
     anthropic_api_key: str | None = Field(default=None, repr=False)
     no_cache: bool = False

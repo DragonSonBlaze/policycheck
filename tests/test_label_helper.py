@@ -9,13 +9,13 @@ from pgvector.psycopg import register_vector
 from policycheck.config import DEFAULT_DATABASE_URL, load_settings
 from policycheck.eval.labelhelper import (
     Candidate,
+    bm25_candidates,
     clause_by_id,
     dense_candidates,
     format_candidate,
     format_full,
     format_listing,
-    keyword_candidates,
-    keywords,
+    query_tokens,
 )
 from policycheck.index.db import connect
 
@@ -34,27 +34,26 @@ def db() -> psycopg.Connection:
     conn.close()
 
 
-def test_keywords_keep_words_of_four_or_more_letters_once() -> None:
-    assert keywords("Knee replacement, in 2 years: knee waiting-period!") == [
-        "knee",
-        "replacement",
-        "years",
-        "waiting",
-        "period",
+def test_query_tokens_are_the_index_tokens_without_repeats() -> None:
+    assert query_tokens("Knee replacement, knee pre-existing 30 days") == [
+        "knee", "replacement", "preexisting", "30", "day",
     ]
-    assert keywords("no long words here") == ["long", "words", "here"]
-    assert keywords("a b cd") == []
 
 
-def test_keyword_list_is_ranked_by_matched_word_count(db: psycopg.Connection) -> None:
-    words = keywords(PHRASE)
-    hits = keyword_candidates(db, PHRASE, POLICY)
+def test_bm25_list_is_ranked_by_score_and_stays_in_the_policy(db: psycopg.Connection) -> None:
+    hits = bm25_candidates(db, PHRASE, POLICY, load_settings())
     assert 0 < len(hits) <= 15
     assert len({c.clause_id for c in hits}) == len(hits)
-    counts = [sum(1 for w in words if w in c.text.lower()) for c in hits]
-    assert all(count >= 1 for count in counts)
-    assert counts == sorted(counts, reverse=True)
     assert all(c.clause_id.startswith(f"{POLICY}:") for c in hits)
+
+
+def test_bm25_puts_waiting_period_clauses_first_not_grace_period(db: psycopg.Connection) -> None:
+    """Before V2 the keyword count returned Grace Period, Migration and Portability first. BM25 weights the rarer
+    words, so the waiting-period clauses lead."""
+    top5 = [c.clause_id for c in bm25_candidates(db, PHRASE, POLICY, load_settings())[:5]]
+    assert f"{POLICY}:wording:A.g2.30" in top5  # "Waiting Period" definition
+    assert f"{POLICY}:wording:Excl02" in top5  # specified disease waiting period
+    assert f"{POLICY}:wording:A.17" not in top5  # Grace Period
 
 
 def test_dense_list_has_at_most_fifteen_clauses_of_the_policy(db: psycopg.Connection) -> None:

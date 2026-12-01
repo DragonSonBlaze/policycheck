@@ -133,3 +133,73 @@ def test_load_facets_file_reads_the_demo_file() -> None:
     assert output.facts.room_rent_per_day_inr == 7000
     assert output.facts.sum_insured_inr == 500000
     assert [f.facet_type for f in output.facets] == ["specific_waiting", "room_rent", "pre_existing"]
+
+
+SPARSE = {
+    "room rent cap": [("P2", 3.0, 1), ("P9", 1.0, 2)],
+    "ped wait": [("P3", 2.0, 1)],
+}
+
+
+@pytest.fixture
+def sparse_calls(monkeypatch: pytest.MonkeyPatch, fakes: dict[str, list]) -> list[str]:
+    """Replaces the BM25 search. Each call is recorded by its query text."""
+    calls: list[str] = []
+
+    def fake_sparse(query, policy_id, k, conn=None, settings=None):  # noqa: ANN001
+        calls.append(query)
+        return SPARSE.get(query, [])[:k]
+
+    monkeypatch.setattr(pipeline_mod, "sparse_search", fake_sparse)
+    return calls
+
+
+def test_b_fuses_dense_and_bm25_per_facet_with_rrf(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    settings = load_settings()
+    result = pipeline_mod.retrieve("claim", "pol", "b", settings=settings)
+    assert sorted(sparse_calls) == ["ped wait", "room rent cap"]
+    assert result.dense_per_facet == {"room rent cap": ["P1", "P2"], "ped wait": ["P3", "P1"]}
+    assert result.sparse_per_facet == {"room rent cap": ["P2", "P9"], "ped wait": ["P3"]}
+    # RRF k=60 for "room rent cap": P2 = 1/62 + 1/61, P1 = 1/61, P9 = 1/62, so P2, P1, P9.
+    assert result.per_facet["room rent cap"] == ["P2", "P1", "P9"]
+    assert result.per_facet["ped wait"] == ["P3", "P1"]
+    expected = round_robin_merge(
+        {q: [ClauseHit(clause_id=c, rank=i + 1, score=0.0) for i, c in enumerate(ids)] for q, ids in result.per_facet.items()},
+        settings.retrieval.pool_k,
+    )
+    assert [r.clause_id for r in result.ranked] == [r.clause_id for r in expected]
+    assert result.expansions == [] and fakes["graph"] == []
+    assert {"sparse", "fuse", "search"} <= set(result.timings_ms)
+
+
+def test_b_fused_list_is_cut_to_pool_k(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    settings = load_settings()
+    small = settings.model_copy(update={"retrieval": settings.retrieval.model_copy(update={"pool_k": 2})})
+    result = pipeline_mod.retrieve("claim", "pol", "b", settings=small)
+    assert all(len(ids) <= 2 for ids in result.per_facet.values())
+    assert len(result.ranked) <= 2
+
+
+def test_a_and_a0_never_touch_bm25_and_keep_their_output_shape(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    settings = load_settings()
+    for setup, scenario in (("a0", "scenario"), ("a", "claim")):
+        result = pipeline_mod.retrieve(scenario, "pol", setup, settings=settings)
+        assert result.sparse_per_facet == {} and result.dense_per_facet == {}
+        assert "sparse" not in result.timings_ms and "fuse" not in result.timings_ms
+        assert result.per_facet == {q: [h.clause_id for h in HITS[q]] for q in result.per_facet}
+    assert sparse_calls == []
+
+
+def test_d_on_base_b_fuses_before_expanding(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    settings = load_settings()
+    base_b = settings.model_copy(update={"expansion": settings.expansion.model_copy(update={"base_setup": "b"})})
+    result = pipeline_mod.retrieve("claim", "pol", "d", settings=base_b)
+    assert sorted(sparse_calls) == ["ped wait", "room rent cap"]
+    assert result.sparse_per_facet
+    assert fakes["graph"] == ["pol"]
+
+
+def test_d_on_default_base_a_does_not_use_bm25(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    assert load_settings().expansion.base_setup == "a"
+    result = pipeline_mod.retrieve("claim", "pol", "d", settings=load_settings())
+    assert sparse_calls == [] and result.sparse_per_facet == {}

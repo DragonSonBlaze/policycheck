@@ -17,12 +17,18 @@ Status = Literal["ok", "dry_run", "error"]
 
 
 class RankEntry(BaseModel):
-    """Where one gold clause landed. Ranks are 1-based; None means absent from that list."""
+    """Where one gold clause landed. Ranks are 1-based; None means absent from that list.
+
+    per_facet is the DENSE rank in each facet's list. sparse_per_facet (BM25 rank) and fused_per_facet (rank in the
+    RRF-fused list that feeds the merge) are filled for setup b and for setup d on base b; they are empty otherwise.
+    """
 
     clause_id: str
     per_facet: dict[str, int | None]
     merged_rank: int | None
     in_final_context: bool
+    sparse_per_facet: dict[str, int | None] = Field(default_factory=dict)
+    fused_per_facet: dict[str, int | None] = Field(default_factory=dict)
 
 
 class LlmCall(BaseModel):

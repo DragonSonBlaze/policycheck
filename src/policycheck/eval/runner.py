@@ -27,7 +27,7 @@ from policycheck.eval.trace import CaseTrace, GoldLabel, LlmCall, RankEntry
 from policycheck.index.db import connect
 from policycheck.retrieve.pipeline import SETUPS, RetrievalResult, retrieve
 
-Setup = Literal["a0", "a", "d"]
+Setup = Literal["a0", "a", "b", "d"]
 TRACES_NAME = "traces.jsonl"
 SUMMARY_NAME = "summary.md"
 
@@ -65,23 +65,31 @@ def select_cases(cases: list[Case], split: str, include_drafts: bool, limit: int
     return chosen if limit is None else chosen[:limit]
 
 
+def _ranks_in(clause_id: str, lists: dict[str, list[str]]) -> dict[str, int | None]:
+    return {query: (ids.index(clause_id) + 1 if clause_id in ids else None) for query, ids in lists.items()}
+
+
 def build_rank_log(
     gold_ids: list[str],
     per_facet: dict[str, list[str]],
     merged_ids: list[str],
     context_ids: list[str],
+    sparse_per_facet: dict[str, list[str]] | None = None,
+    fused_per_facet: dict[str, list[str]] | None = None,
 ) -> list[RankEntry]:
-    """For each gold clause: its 1-based rank in each facet list, in the merged list, and whether it is in context."""
+    """For each gold clause: its 1-based rank in each facet list (dense; plus BM25 and fused for setup b), in the
+    merged list, and whether it is in context."""
     entries: list[RankEntry] = []
     for clause_id in gold_ids:
-        per = {query: (ids.index(clause_id) + 1 if clause_id in ids else None) for query, ids in per_facet.items()}
         merged_rank = merged_ids.index(clause_id) + 1 if clause_id in merged_ids else None
         entries.append(
             RankEntry(
                 clause_id=clause_id,
-                per_facet=per,
+                per_facet=_ranks_in(clause_id, per_facet),
                 merged_rank=merged_rank,
                 in_final_context=clause_id in context_ids,
+                sparse_per_facet=_ranks_in(clause_id, sparse_per_facet or {}),
+                fused_per_facet=_ranks_in(clause_id, fused_per_facet or {}),
             )
         )
     return entries
@@ -162,8 +170,14 @@ def run_case(
                 "findings": run.output.findings,
                 "dropped_findings": run.dropped_findings,
             }
+        fused_source = result.per_facet if result.sparse_per_facet else None
         rank_log = build_rank_log(
-            case.gold_clause_ids, result.per_facet, fields["merged_clause_ids"], fields["context_clause_ids"]
+            case.gold_clause_ids,
+            result.dense_per_facet or result.per_facet,
+            fields["merged_clause_ids"],
+            fields["context_clause_ids"],
+            sparse_per_facet=result.sparse_per_facet,
+            fused_per_facet=fused_source,
         )
         return CaseTrace(**base, status="ok", rank_log=rank_log, **fields, **verdict_fields)
     except Exception as exc:  # one bad case must not stop the run; the error is in the trace

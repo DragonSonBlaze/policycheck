@@ -16,16 +16,18 @@ from policycheck.answer.verdict import run_verdict
 from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import CaseError
 from policycheck.eval.labelhelper import (
+    bm25_candidates,
     clause_by_id,
     dense_candidates,
     format_full,
     format_listing,
-    keyword_candidates,
-    keywords,
+    query_tokens,
 )
 from policycheck.eval.runner import compare_runs, run_eval
 from policycheck.index.db import connect
+from policycheck.index.tokenize import tokenize
 from policycheck.retrieve.pipeline import load_facets_file, retrieve
+from policycheck.retrieve.sparse import load_index
 from policycheck.index.load import rebuild as rebuild_index
 from policycheck.ingest.clean import clean_document, render_cleaning_report, write_pages_jsonl
 from policycheck.ingest.extract import extract_pdf
@@ -424,10 +426,11 @@ def index(
 
 
 class SetupChoice(str, Enum):
-    """Retrieval setups: a0 and a (V1), d (E3: a plus dependency-closed expansion)."""
+    """Retrieval setups: a0 and a (V1), b (V2: a plus BM25 fused by RRF), d (E3: a, or b, plus expansion)."""
 
     a0 = "a0"
     a = "a"
+    b = "b"
     d = "d"
 
 
@@ -435,7 +438,9 @@ class SetupChoice(str, Enum):
 def ask(
     scenario: str = typer.Argument(..., help="The claim, in plain English."),
     policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
-    setup: SetupChoice = typer.Option(..., "--setup", help="a0: raw scenario. a: LLM facets. d: a + expansion."),
+    setup: SetupChoice = typer.Option(
+        ..., "--setup", help="a0: raw scenario. a: LLM facets. b: a + BM25 (RRF). d: a + expansion."
+    ),
     retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Stop after retrieval (no verdict call)."),
     facets_file: Path | None = typer.Option(
         None,
@@ -493,7 +498,9 @@ app.add_typer(eval_app, name="eval")
 @eval_app.callback()
 def eval_run(
     ctx: typer.Context,
-    setup: SetupChoice | None = typer.Option(None, "--setup", help="a0: raw scenario. a: LLM facets."),
+    setup: SetupChoice | None = typer.Option(
+        None, "--setup", help="a0: raw scenario. a: LLM facets. b: a + BM25 (RRF). d: a + expansion."
+    ),
     split: str | None = typer.Option(None, "--split", help="dev or test."),
     limit: int | None = typer.Option(None, "--limit", min=1, help="Only the first N selected cases."),
     include_drafts: bool = typer.Option(False, "--include-drafts", help="Also run draft cases (no gold)."),
@@ -550,13 +557,45 @@ def eval_compare(
         raise typer.Exit(code=1) from exc
 
 
+@app.command(name="sparse")
+def sparse_cmd(
+    query: str = typer.Argument(..., help="Query text, tokenized the same way as the index."),
+    policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
+) -> None:
+    """Top 10 clauses by BM25 (the sparse index of setup b) with scores and the query tokens each one matches."""
+    settings = load_settings()
+    conn = connect(settings.database_url)
+    register_vector(conn)
+    try:
+        if conn.execute("select 1 from policy where policy_id = %s", (policy,)).fetchone() is None:
+            typer.echo(f"ERROR: unknown policy_id {policy!r}", err=True)
+            raise typer.Exit(code=1)
+        entry = load_index(policy, conn=conn, settings=settings)
+        tokens = tokenize(query)
+        ranked = entry.index.top(query, 10)
+        clauses = fetch_clauses(conn, [cid for cid, _ in ranked])
+        typer.echo(f"Query tokens: {', '.join(tokens) or '(none)'}")
+        typer.echo(
+            f"Index: {len(entry.index)} clauses of {policy}, avgdl {entry.index.avgdl:.1f} tokens, "
+            f"k1 {settings.sparse.k1}, b {settings.sparse.b}, built in {entry.build_ms} ms (cached per process)"
+        )
+        for rank, (clause_id, score) in enumerate(ranked, start=1):
+            clause = clauses.get(clause_id)
+            heading = clause.heading if clause is not None else "(not in clause table)"
+            matched = entry.index.matched_terms(tokens, clause_id)
+            typer.echo(f"{rank:>2}. {score:8.4f} {clause_id} | {heading}")
+            typer.echo(f"      matched: {', '.join(matched) or '-'}")
+    finally:
+        conn.close()
+
+
 @app.command(name="label-helper")
 def label_helper(
     text: str | None = typer.Argument(None, help="Phrase to search for (used with --policy)."),
     policy: str | None = typer.Option(None, "--policy", help="policy_id to search, e.g. hdfc-optima-secure."),
     show: str | None = typer.Option(None, "--show", help="Print one full clause by clause_id."),
 ) -> None:
-    """Candidate clauses for labelling: top 15 by dense search and top 15 by keyword match."""
+    """Candidate clauses for labelling: top 15 by dense search and top 15 by BM25 (sparse) search."""
     settings = load_settings()
     conn = connect(settings.database_url)
     register_vector(conn)
@@ -576,7 +615,7 @@ def label_helper(
             raise typer.Exit(code=1)
         typer.echo(format_listing("DENSE", dense_candidates(conn, text, policy, settings)))
         typer.echo("")
-        typer.echo(format_listing(f"KEYWORD ({', '.join(keywords(text)) or 'no 4+ letter words'})",
-                                  keyword_candidates(conn, text, policy)))
+        tokens = ", ".join(query_tokens(text)) or "no searchable tokens"
+        typer.echo(format_listing(f"BM25 ({tokens})", bm25_candidates(conn, text, policy, settings)))
     finally:
         conn.close()

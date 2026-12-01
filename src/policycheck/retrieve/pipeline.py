@@ -1,5 +1,6 @@
-"""S8: retrieval pipeline for setups a0 (raw scenario, no LLM), a (LLM facets, dense per facet, merge) and
-d (setup a, then E3 dependency-closed expansion over the final_k primary clauses)."""
+"""S8: retrieval pipeline for setups a0 (raw scenario, no LLM), a (LLM facets, dense per facet, merge), b (setup a
+plus BM25 per facet, fused with RRF) and d (setup a, or b when expansion.base_setup is b, then E3 dependency-closed
+expansion over the final_k primary clauses)."""
 
 from __future__ import annotations
 
@@ -23,10 +24,12 @@ from policycheck.retrieve.dense import ClauseHit, search_dense
 from policycheck.index.graph import Graph, load_graph
 from policycheck.retrieve.expand import Expansion, InlineNote, expand, inline_exception_notes
 from policycheck.retrieve.facets import Facet, Facts, FacetOutput, extract_facets
+from policycheck.retrieve.fuse import rrf
 from policycheck.retrieve.merge import RankedClause, round_robin_merge
+from policycheck.retrieve.sparse import sparse_search
 
-Setup = Literal["a0", "a", "d"]
-SETUPS: tuple[Setup, ...] = ("a0", "a", "d")
+Setup = Literal["a0", "a", "b", "d"]
+SETUPS: tuple[Setup, ...] = ("a0", "a", "b", "d")
 
 
 class RetrievalResult(BaseModel):
@@ -36,7 +39,11 @@ class RetrievalResult(BaseModel):
     facts: Facts | None = None
     facets: list[Facet] | None = None
     ranked: list[RankedClause]
+    # per_facet is the list each facet contributes to the merge: dense for a0/a/d(base a), RRF-fused for b and d(base b).
     per_facet: dict[str, list[str]]
+    # Setup b (and d on base b) only: the dense and BM25 lists that were fused. Empty for a0, a and d(base a).
+    dense_per_facet: dict[str, list[str]] = Field(default_factory=dict)
+    sparse_per_facet: dict[str, list[str]] = Field(default_factory=dict)
     timings_ms: dict[str, float]
     llm_meta: list[CallMeta] = Field(default_factory=list)
     expansions: list[Expansion] = Field(default_factory=list)
@@ -123,6 +130,33 @@ def _token_fn(db: psycopg.Connection, settings: Settings, embed_model: Any | Non
     return count
 
 
+def _fuse_facet(
+    db: psycopg.Connection,
+    cfg: Settings,
+    query: str,
+    policy_id: str,
+    dense_hits: list[ClauseHit],
+    timings: dict[str, float],
+    dense_by_facet: dict[str, list[str]],
+    sparse_by_facet: dict[str, list[str]],
+) -> list[ClauseHit]:
+    """Setup b for one facet: BM25 top pool_k, then RRF with the dense list, cut to pool_k. Records both lists."""
+    pool_k = cfg.retrieval.pool_k
+    started = time.perf_counter()
+    sparse = sparse_search(query, policy_id, k=pool_k, conn=db, settings=cfg)
+    timings["sparse"] += _elapsed_ms(started)
+
+    started = time.perf_counter()
+    dense_ids = [h.clause_id for h in dense_hits]
+    sparse_ids = [cid for cid, _score, _rank in sparse]
+    fused = rrf([dense_ids, sparse_ids], k=cfg.fusion.rrf_k)[:pool_k]
+    timings["fuse"] += _elapsed_ms(started)
+
+    dense_by_facet[query] = dense_ids
+    sparse_by_facet[query] = sparse_ids
+    return [ClauseHit(clause_id=cid, rank=rank, score=score) for cid, score, rank in fused]
+
+
 def retrieve(
     scenario: str,
     policy_id: str,
@@ -136,7 +170,9 @@ def retrieve(
 
     a0: the raw scenario is the single dense query. No LLM call.
     a : the facets LLM call yields facts and queries; each query is searched densely; results are merged.
-    d : setup a, then dependency-closed expansion of the final_k primary clauses over the clause graph.
+    b : setup a, but each facet also gets a BM25 list; the two lists are fused with RRF (config fusion.rrf_k).
+    d : setup a (or b, when expansion.base_setup is b), then dependency-closed expansion of the final_k primary
+        clauses over the clause graph.
     facets_override replaces the facets LLM call (a and d only); used by `ask --facets-file`.
     """
     if setup not in SETUPS:
@@ -146,6 +182,11 @@ def retrieve(
     cfg = settings or load_settings()
     total_started = time.perf_counter()
     timings: dict[str, float] = {"facets": 0.0, "embed": 0.0, "search": 0.0, "merge": 0.0}
+    use_sparse = setup == "b" or (setup == "d" and cfg.expansion.base_setup == "b")
+    if use_sparse:
+        timings.update({"sparse": 0.0, "fuse": 0.0})
+    dense_by_facet: dict[str, list[str]] = {}
+    sparse_by_facet: dict[str, list[str]] = {}
     llm_meta: list[CallMeta] = []
 
     facts: Facts | None = None
@@ -182,6 +223,8 @@ def retrieve(
             started = time.perf_counter()
             hits = search_dense(db, vector, policy_id, cfg.retrieval.pool_k)
             timings["search"] += _elapsed_ms(started)
+            if use_sparse:
+                hits = _fuse_facet(db, cfg, query, policy_id, hits, timings, dense_by_facet, sparse_by_facet)
             per_facet_hits[query] = hits
 
         started = time.perf_counter()
@@ -212,8 +255,9 @@ def retrieve(
             timings["expand"] = _elapsed_ms(started)
 
     timings["total"] = _elapsed_ms(total_started)
-    for key in ("embed", "search"):
-        timings[key] = round(timings[key], 1)
+    for key in ("embed", "search", "sparse", "fuse"):
+        if key in timings:
+            timings[key] = round(timings[key], 1)
 
     return RetrievalResult(
         setup=setup,
@@ -221,6 +265,8 @@ def retrieve(
         facets=facets,
         ranked=ranked,
         per_facet={q: [h.clause_id for h in hits] for q, hits in per_facet_hits.items()},
+        dense_per_facet=dense_by_facet,
+        sparse_per_facet=sparse_by_facet,
         timings_ms=timings,
         llm_meta=llm_meta,
         expansions=expansions,

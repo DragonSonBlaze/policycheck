@@ -219,7 +219,7 @@ def test_setup_a_keeps_at_most_max_facets(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_unknown_setup_is_rejected() -> None:
     with pytest.raises(ValueError):
-        retrieve(KNEE_SCENARIO, "p", "b")  # type: ignore[arg-type]
+        retrieve(KNEE_SCENARIO, "p", "z")  # type: ignore[arg-type]
 
 
 # ---------- DB-backed ----------

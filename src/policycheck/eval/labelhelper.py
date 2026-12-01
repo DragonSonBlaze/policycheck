@@ -1,23 +1,23 @@
 """S10: label helper. Lists candidate clauses for a phrase so Manav can pick gold clause ids quickly.
 
-Two lists: dense (bge query embedding, the same path as retrieval) and keyword (case-insensitive ILIKE on each
-word of 4+ letters, ranked by how many of those words the clause contains). No LLM call.
+Two lists: dense (bge query embedding, the same path as retrieval) and BM25 (the V2 sparse index over the policy's
+clauses, the same search as setup b). Rare words outweigh common ones, unlike the old keyword count. No LLM call.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 import psycopg
 
 from policycheck.config import Settings
 from policycheck.index.embed import embed_query
+from policycheck.index.tokenize import tokenize
 from policycheck.retrieve.dense import search_dense
+from policycheck.retrieve.sparse import sparse_search
 
 TOP_N = 15
 SNIPPET_CHARS = 200
-KEYWORD_RE = re.compile(r"[A-Za-z]{4,}")
 
 
 @dataclass(frozen=True)
@@ -30,14 +30,6 @@ class Candidate:
     page_start: int
     page_end: int
     text: str
-
-
-def keywords(phrase: str) -> list[str]:
-    """Distinct lowercase words of 4+ letters, in order of first appearance."""
-    seen: dict[str, None] = {}
-    for word in KEYWORD_RE.findall(phrase):
-        seen.setdefault(word.lower(), None)
-    return list(seen)
 
 
 def _to_candidates(conn: psycopg.Connection, clause_ids: list[str]) -> list[Candidate]:
@@ -66,20 +58,20 @@ def dense_candidates(
     return _to_candidates(conn, [h.clause_id for h in hits][:TOP_N])
 
 
-def keyword_candidates(conn: psycopg.Connection, phrase: str, policy_id: str) -> list[Candidate]:
-    """Top TOP_N clauses of one policy by the number of keyword words (4+ letters) they contain (ILIKE)."""
-    words = keywords(phrase)
-    if not words:
-        return []
-    patterns = [f"%{w}%" for w in words]
-    count_expr = " + ".join("(text ilike %s)::int" for _ in words)
-    where_expr = " or ".join("text ilike %s" for _ in words)
-    sql = (
-        f"select clause_id from clause where policy_id = %s and ({where_expr}) "
-        f"order by ({count_expr}) desc, clause_id limit %s"
-    )
-    rows = conn.execute(sql, [policy_id, *patterns, *patterns, TOP_N]).fetchall()
-    return _to_candidates(conn, [str(r[0]) for r in rows])
+def bm25_candidates(
+    conn: psycopg.Connection,
+    phrase: str,
+    policy_id: str,
+    settings: Settings,
+) -> list[Candidate]:
+    """Top TOP_N clauses of one policy by BM25 over the clause index (the sparse search of setup b)."""
+    hits = sparse_search(phrase, policy_id, k=TOP_N, conn=conn, settings=settings)
+    return _to_candidates(conn, [cid for cid, _score, _rank in hits])
+
+
+def query_tokens(phrase: str) -> list[str]:
+    """The tokens BM25 searches for, as printed in the list title."""
+    return list(dict.fromkeys(tokenize(phrase)))
 
 
 def clause_by_id(conn: psycopg.Connection, clause_id: str) -> Candidate | None:

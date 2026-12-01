@@ -20,9 +20,18 @@ retrieval:
 chunk:
   max_tokens: 400
 
+# V2 sparse index: BM25 per policy over clauses (index/bm25.py). Setup b fuses it with dense by RRF.
+sparse:
+  k1: 1.5
+  b: 0.75
+
+fusion:
+  rrf_k: 60
+
 # E3 setup d: dependency-closed expansion over the clause graph (docs/LINKING.md, Retrieval).
 # Ablations: use_in_edges: false, or narrow types_enabled (e.g. [REFERS_TO] for "c + REFERS_TO").
 expansion:
+  base_setup: a  # setup d starts from "a" (dense) or "b" (dense + BM25 via RRF)
   max_clauses: 8
   max_tokens: 3000
   must_include_max: 3
