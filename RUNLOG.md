@@ -984,3 +984,25 @@ QUESTIONS: none
   - tests/test_eval_report.py: the expected recall@5 cell now carries its CI ("100.0% [100.0, 100.0]"), as the spec requires CIs on headline shares.
   - Not touched: docs/, agent/, api/, web/, pyproject.toml, uv.lock, .gitignore, README.md, tests/test_review_s1_s3.py, tests/test_markers.py. (pyproject.toml and uv.lock show changes from the parallel agent, not from P3.)
 - QUESTIONS: none
+
+## STEP S1-S3 SUFFICIENCY (2026-12-03)
+- DONE S1 (signal and gate, setup d): src/policycheck/answer/sufficiency.py (deterministic pre-checks: facet coverage on per-facet reranker scores, exclusion overrides via OVERRIDES/EXCEPTION_OF in-edges, list items via PART_OF; LLM rater role "sufficiency" with typed gaps primary/definition/exception/table/list_item and fact; decision and stage). src/policycheck/answer/abstain.py gate4_sufficiency (signal never changes the verdict; gate fires before the verdict call). src/policycheck/answer/answer.py takes a sufficiency hook (runs after gate 1). src/policycheck/llm/prompts/sufficiency.md (versioned). config.py / config.yaml: suff block (mode "off" by default, min_rerank 0.30, repair_max_clauses 4, repair_max_tokens 1500, rater_role sufficiency, prechecks/rater switches), models.sufficiency claude-haiku-5-5, effort.sufficiency low. llm/client.py role "sufficiency". llm/provenance.py records the sufficiency prompt only when the check runs.
+- DONE S2 (typed repair, setup s): src/policycheck/retrieve/repair.py (definition: term_index then USES_DEFINITION; exception: hints, OVERRIDES/EXCEPTION_OF in-edges, restricted hybrid+rerank search; table: LIMITED_BY_TABLE/PART_OF out-edges then table search; list_item: PART_OF in-edges, reranked when more than 3; primary: hints then search; budget caps; one round). Setup s = d + gate + repair (eval runner, CLI, API). API SSE event sufficiency between expansions and reasoning. web/src/types.ts and CheckView.tsx: "Check sufficiency" stage and SufficiencyCard.
+- DONE S3: src/policycheck/eval/suffmetrics.py (gate 4 fire and false-abstention rates, repair success and precision, context recall before/after, gap-link recovered share, rater calls, latency, cost), src/policycheck/eval/selective.py (selective curve: tau in 0.2/0.3/0.4/0.5 x suff off/on, from traces; unknown cases reported), eval/metrics.py (Metrics.sufficiency, Metrics.selective), eval/report.py (Sufficiency section in summary.md), eval/table.py (4 new columns), eval/agreement.py + cli (judge-sample --rater writes rater_sample.csv; agreement includes the rater row).
+- CLI: policycheck ask --setup s, with --facets-file and --retrieval-only (prints the deterministic pre-checks only).
+- TESTS: tests/test_sufficiency.py, tests/test_repair.py, tests/test_api_sufficiency.py, tests/test_eval_runner_s.py, tests/test_eval_sufficiency.py, tests/test_cli_sufficiency.py. Live (skipped by default): test_sufficiency_rater_live_returns_a_typed_output (the one new LLM path).
+- CHECKS: uv run pytest -q -p no:warnings after S1: 586 passed, 5 deselected. After S2: 608 passed, 5 deselected. After S3: 621 passed, 5 deselected. Final: 631 passed, 5 deselected.
+- CHECKS: cd web && npm run build exits 0 (tsc -b and vite build).
+- CHECKS (real, no LLM): policycheck ask --policy hdfc-optima-secure --setup s --retrieval-only --facets-file data/cases/demo_facets_knee.json "...": pre-checks facet_coverage ok (3 of 3), exclusion_override ok (0 checked), list_item_rule ok (2 checked, 0 without rule).
+- CHECKS (real, no LLM): same with data/cases/demo_facets_protect.json: facet_coverage ok (1 of 1), exclusion_override ok (1 checked, 0 without override), list_item_rule ok (0 checked).
+- NUMBERS: the two pre-check counts above are from the real command output. No accuracy or repair numbers exist yet (no LLM run, no dev labels).
+- SKIPPED / DEVIATIONS:
+  - Ablation rows (prechecks only, rater only, d + gate without repair, token-matched) are not run. The switches exist (suff.prechecks, suff.rater, suff.mode) but running them needs LLM calls and labelled dev cases.
+  - The check runs only on setups d and s. Other setups never get a hook, so their verdicts are unchanged even when suff.mode is signal or gate.
+  - Regression: the existing 552 tests are unchanged and pass. For setups a0..agent with mode off there is no new code path (hook is None; gates unchanged, no sufficiency prompt in provenance). No baseline trace was re-generated, so the byte comparison of trace files is not done; the traces gain a null sufficiency key.
+  - Rater output schema has no hint field (RaterMissing); hints come only from the graph checks.
+  - eval sweep does not accept setup s (it accepts a0..d only).
+  - Rater agreement with human labels is wired (judge-sample --rater, agreement) but there are no human labels yet.
+  - Selective curve: coverage = answered / (answered + abstained); cases without a verdict call in the trace are unknown at that tau and are not counted (no re-run).
+  - Pre-checks need per-facet reranker scores, so they are not evaluated on base a or b.
+- QUESTIONS: none

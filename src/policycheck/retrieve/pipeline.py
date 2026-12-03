@@ -60,6 +60,9 @@ class RetrievalResult(BaseModel):
     fused_per_facet: dict[str, list[str]] = Field(default_factory=dict)
     # Setup c (and d on base c) only: clause_id -> reranker score, max over the facets that retrieved it.
     rerank_scores: dict[str, float] = Field(default_factory=dict)
+    # S1: setup c (and d on base c): facet query -> {clause_id: reranker score} for that facet's own pool. The
+    # sufficiency pre-check reads it (a facet is covered by a primary clause that scores high on its own query).
+    facet_rerank: dict[str, dict[str, float]] = Field(default_factory=dict)
     rerank_cache_hits: int = 0
     rerank_cache_misses: int = 0
     timings_ms: dict[str, float]
@@ -331,8 +334,10 @@ def retrieve(
         ranked = round_robin_merge(per_facet_hits, cfg.retrieval.pool_k)
         timings["merge"] = _elapsed_ms(started)
         rerank_scores: dict[str, float] = {}
+        facet_rerank: dict[str, dict[str, float]] = {}
         if use_rerank:
-            for hits in per_facet_hits.values():
+            for query, hits in per_facet_hits.items():
+                facet_rerank[query] = {hit.clause_id: hit.score for hit in hits}
                 for hit in hits:
                     rerank_scores[hit.clause_id] = max(hit.score, rerank_scores.get(hit.clause_id, 0.0))
 
@@ -385,6 +390,7 @@ def retrieve(
         sparse_per_facet=sparse_by_facet,
         fused_per_facet=fused_by_facet,
         rerank_scores=rerank_scores,
+        facet_rerank=facet_rerank,
         rerank_cache_hits=rerank_stats.hits,
         rerank_cache_misses=rerank_stats.misses,
         timings_ms=timings,

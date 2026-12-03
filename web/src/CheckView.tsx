@@ -8,6 +8,8 @@ import type {
   Facet,
   EventName,
   ExpansionsEvent,
+  SufficiencyEvent,
+  SufficiencyMissing,
   Facts,
   Policy,
   Setup,
@@ -33,6 +35,7 @@ const STAGES: { key: EventName; label: string }[] = [
   { key: 'facts', label: 'Facts and facets' },
   { key: 'clauses', label: 'Retrieve policy clauses' },
   { key: 'expansions', label: 'Follow dependencies' },
+  { key: 'sufficiency', label: 'Check sufficiency' },
   { key: 'reasoning', label: 'Reasoning steps' },
   { key: 'verdict', label: 'Verdict' },
   { key: 'cost', label: 'Cost math' },
@@ -259,6 +262,8 @@ export default function CheckView() {
         <ExpansionsCard data={result.expansions} onOpen={setDrawer} />
       )}
 
+      {result.sufficiency && <SufficiencyCard data={result.sufficiency} onOpen={setDrawer} />}
+
       {result.reasoning && (
         <details className="card collapsible">
           <summary>Reasoning steps</summary>
@@ -392,6 +397,85 @@ function ExpansionsCard({ data, onOpen }: { data: ExpansionsEvent; onOpen: (id: 
         </div>
       )}
     </section>
+  )
+}
+
+function SufficiencyCard({ data, onOpen }: { data: SufficiencyEvent; onOpen: (id: string) => void }) {
+  const flagged = data.prechecks.filter((c) => c.evaluated && !c.ok)
+  return (
+    <section className="card">
+      <h2>Sufficiency check</h2>
+      <p className="small muted">
+        mode {data.mode}, repair {data.repair ? 'on' : 'off'}. Gate 4: {data.gate.fired ? 'abstained' : 'passed'}.
+      </p>
+      <h3>Pre-checks (no model call)</h3>
+      <ul className="plain-list">
+        {data.prechecks.map((c) => (
+          <li key={c.name} className="small">
+            <strong>{c.name.replace(/_/g, ' ')}</strong>: {!c.evaluated ? 'not evaluated' : c.ok ? 'ok' : 'flagged'}. {c.detail}
+          </li>
+        ))}
+      </ul>
+      {data.round0 && (
+        <>
+          <h3>Rater, round 0: {data.round0.sufficient ? 'sufficient' : 'insufficient'}</h3>
+          <p className="small">{data.round0.reason}</p>
+          {data.round0.missing.length > 0 && <MissingList items={data.round0.missing} />}
+        </>
+      )}
+      {data.repairs.length > 0 && (
+        <>
+          <h3>Repairs ({data.repairs.length} clause(s), {data.repair_tokens} tokens)</h3>
+          <ul className="findings">
+            {data.repairs.map((r) => (
+              <li key={r.clause_id + r.route}>
+                <div className="finding-head">
+                  <span className="via">{r.via}</span>
+                  <ClauseChip id={r.clause_id} onOpen={onOpen} />
+                  <span className="muted small">{r.heading}</span>
+                </div>
+                <p className="small mono-wrap">route {r.route} for {r.type}</p>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {data.round1 && (
+        <>
+          <h3>Rater, round 1 (after repair): {data.round1.sufficient ? 'sufficient' : 'insufficient'}</h3>
+          <p className="small">{data.round1.reason}</p>
+        </>
+      )}
+      {data.gaps.length > 0 ? (
+        <>
+          <h3>Still missing</h3>
+          <MissingList items={data.gaps} />
+        </>
+      ) : (
+        <p className="small">No clause gap left.</p>
+      )}
+      {data.facts_missing.length > 0 && (
+        <>
+          <h3>Facts the user has not stated</h3>
+          <MissingList items={data.facts_missing} />
+        </>
+      )}
+      {flagged.length === 0 && data.prechecks.length > 0 && <p className="muted small">All deterministic checks passed.</p>}
+      <p className="small mono-wrap">{data.gate.reason}</p>
+    </section>
+  )
+}
+
+function MissingList({ items }: { items: SufficiencyMissing[] }) {
+  return (
+    <ul className="plain-list small">
+      {items.map((m, i) => (
+        <li key={i}>
+          <span className="via">{m.type}</span> {m.what}
+          {m.search_query && <span className="muted"> (query: {m.search_query})</span>}
+        </li>
+      ))}
+    </ul>
   )
 }
 

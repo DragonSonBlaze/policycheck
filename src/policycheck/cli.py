@@ -12,7 +12,10 @@ from pgvector.psycopg import register_vector
 
 from policycheck.answer.context import context_rows, fetch_clauses
 from policycheck.answer.answer import answer_claim
-from policycheck.answer.render import TOP_SHOWN, render_answer, render_expansions, render_retrieval
+from policycheck.answer.render import TOP_SHOWN, render_answer, render_expansions, render_prechecks, render_retrieval
+from policycheck.answer.sufficiency import resolve_mode, run_prechecks, sufficiency_hook
+from policycheck.index.graph import load_graph
+from policycheck.retrieve.repair import make_db_repairer
 from policycheck.llm.provenance import build_provenance
 from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import CaseError
@@ -24,7 +27,16 @@ from policycheck.eval.labelhelper import (
     format_listing,
     query_tokens,
 )
-from policycheck.eval.agreement import SAMPLE_CSV, agreement_table, read_sample_csv, sample_items, write_sample_csv
+from policycheck.eval.agreement import (
+    RATER_SAMPLE_CSV,
+    SAMPLE_CSV,
+    agreement_table,
+    rater_items,
+    rater_sample_items,
+    read_sample_csv,
+    sample_items,
+    write_sample_csv,
+)
 from policycheck.eval.judge import load_judge, run_judge
 from policycheck.eval.runner import TRACES_NAME, compare_runs, load_traces, run_eval, run_repeats, run_sweep
 from policycheck.eval.table import results_table
@@ -440,6 +452,7 @@ class SetupChoice(str, Enum):
     b = "b"
     c = "c"
     d = "d"
+    s = "s"
     tm = "tm"
     lc = "lc"
     agent = "agent"
@@ -450,9 +463,15 @@ def ask(
     scenario: str = typer.Argument(..., help="The claim, in plain English."),
     policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
     setup: SetupChoice = typer.Option(
-        ..., "--setup", help="a0: raw scenario. a: LLM facets. b: a + BM25 (RRF). d: a + expansion."
+        ...,
+        "--setup",
+        help="a0: raw scenario. a: LLM facets. b: a + BM25 (RRF). c: b + reranker. d: c + expansion. "
+        "s: d + sufficiency check with typed repair (gate 4).",
     ),
-    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Stop after retrieval (no verdict call)."),
+    retrieval_only: bool = typer.Option(
+        False, "--retrieval-only",
+        help="Stop after retrieval (no verdict call). With setup s, print the deterministic pre-checks only.",
+    ),
     facets_file: Path | None = typer.Option(
         None,
         "--facets-file",
@@ -471,9 +490,11 @@ def ask(
             typer.echo(f"ERROR: facets file not found: {facets_file}", err=True)
             raise typer.Exit(code=1)
         facets_override = load_facets_file(facets_file) if facets_file is not None else None
+        # Setup s retrieves as setup d; the check and the repair are added on top (sufficiency_hook).
+        retrieval_setup = "d" if setup.value == "s" else setup.value
         try:
             result = retrieve(
-                scenario, policy, setup.value, settings=settings, conn=conn, facets_override=facets_override
+                scenario, policy, retrieval_setup, settings=settings, conn=conn, facets_override=facets_override
             )
         except ValueError as exc:
             typer.echo(f"ERROR: {exc}", err=True)
@@ -483,13 +504,33 @@ def ask(
         if retrieval_only:
             shown = [*top_ids[:TOP_SHOWN], *(e.clause_id for e in result.expansions)]
             clauses = fetch_clauses(conn, shown)
+            if setup.value == "s":
+                typer.echo("Setup s: retrieval as setup d, then the deterministic pre-checks (no model call)")
             typer.echo(render_retrieval(result, clauses))
-            if setup.value == "d":
+            if setup.value in ("d", "s"):
                 typer.echo(render_expansions(result.expansions, clauses, result.inline_notes))
+            if setup.value == "s" or resolve_mode(setup.value, settings.suff) != "off":
+                context = context_rows(conn, top_ids[:final_k], result.expansions)
+                checks = run_prechecks(
+                    context, top_ids[:final_k], result.facets or [], result.facet_rerank,
+                    load_graph(conn, policy), settings.suff.min_rerank,
+                )
+                typer.echo(render_prechecks(checks))
             return
         context = context_rows(conn, top_ids[:final_k], result.expansions)
         clauses = fetch_clauses(conn, top_ids)
         clauses.update({row.clause_id: row for row in context})
+        hook = sufficiency_hook(
+            setup=setup.value,
+            scenario=scenario,
+            facts=result.facts,
+            facets=result.facets or [],
+            primary_ids=top_ids[:final_k],
+            facet_scores=result.facet_rerank,
+            graph=load_graph(conn, policy),
+            settings=settings,
+            repairer=make_db_repairer(conn, settings, policy) if setup.value == "s" else None,
+        )
         answer = answer_claim(
             scenario,
             result.facts,
@@ -499,9 +540,12 @@ def ask(
             result.expansions,
             [f.facet_type for f in result.facets or []],
             settings,
-            dependency_tags=setup.value == "d",
+            dependency_tags=setup.value in ("d", "s"),
+            sufficiency=hook,
         )
-        typer.echo(render_answer(result, answer, clauses, build_provenance(settings)))
+        if answer.sufficiency is not None:
+            clauses.update({row.clause_id: row for row in answer.sufficiency.rows})
+        typer.echo(render_answer(result, answer, clauses, build_provenance(settings, setup=setup.value)))
     finally:
         conn.close()
 
@@ -657,12 +701,24 @@ def eval_judge(run: str = typer.Option(..., "--run", help="Run id under results/
 
 @eval_app.command("judge-sample")
 def eval_judge_sample(
-    run: str = typer.Option(..., "--run", help="Run id with a judge.jsonl."),
+    run: str = typer.Option(..., "--run", help="Run id with a judge.jsonl (or with sufficiency records, for --rater)."),
     n: int = typer.Option(30, "--n", min=1, help="Items to sample in total (split evenly between the judge types)."),
     seed: int = typer.Option(1, "--seed", help="Sampling seed."),
+    rater: bool = typer.Option(
+        False, "--rater",
+        help="S3: sample the sufficiency rater's decisions instead (writes rater_sample.csv; no judge.jsonl needed).",
+    ),
 ) -> None:
     """Write results/<run_id>/judge_sample.csv for a person to label (the human column is left empty)."""
     run_dir = _run_dir(run)
+    if rater:
+        items = rater_sample_items(rater_items(load_traces(run_dir)), n, seed)
+        if not items:
+            typer.echo(f"ERROR: no sufficiency records in {run_dir}; run setup s or suff.mode gate/signal first", err=True)
+            raise typer.Exit(code=1)
+        write_sample_csv(run_dir / RATER_SAMPLE_CSV, items)
+        typer.echo(f"Wrote {len(items)} rater item(s) to {run_dir / RATER_SAMPLE_CSV} (seed {seed}); fill the human column")
+        return
     judge_file = run_dir / "judge.jsonl"
     if not judge_file.is_file():
         typer.echo(f"ERROR: no judge.jsonl in {run_dir}; run `policycheck eval judge --run {run}` first", err=True)
@@ -680,11 +736,13 @@ def eval_judge_sample(
 def eval_agreement(run: str = typer.Option(..., "--run", help="Run id with a filled judge_sample.csv.")) -> None:
     """Percent agreement and Cohen's kappa between the judge and the human labels, per judge type."""
     run_dir = _run_dir(run)
-    sample = run_dir / SAMPLE_CSV
-    if not sample.is_file():
-        typer.echo(f"ERROR: no {SAMPLE_CSV} in {run_dir}; run `policycheck eval judge-sample --run {run}` first", err=True)
+    samples = [run_dir / SAMPLE_CSV, run_dir / RATER_SAMPLE_CSV]
+    present = [path for path in samples if path.is_file()]
+    if not present:
+        typer.echo(f"ERROR: no {SAMPLE_CSV} or {RATER_SAMPLE_CSV} in {run_dir}; run `policycheck eval judge-sample` first", err=True)
         raise typer.Exit(code=1)
-    typer.echo(agreement_table(read_sample_csv(sample)))
+    rows = [row for path in present for row in read_sample_csv(path)]
+    typer.echo(agreement_table(rows))
 
 
 @eval_app.command("table")

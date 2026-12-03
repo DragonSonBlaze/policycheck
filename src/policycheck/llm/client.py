@@ -15,7 +15,7 @@ from pydantic import BaseModel, ValidationError
 from policycheck.config import Settings, load_settings
 from policycheck.llm.cache import append_usage_log, cache_key, read_cache, request_key, write_cache
 
-Role = Literal["facets", "verdict", "judge"]
+Role = Literal["facets", "verdict", "judge", "sufficiency"]
 TURN_LOG_ROLE = "agent"  # usage-log role of the P3 agent loop turns (they use the verdict model)
 # P3 repeats: roles whose cached responses are not read in the current block (see bypass_cache_roles). Writes still happen.
 _BYPASS_ROLES: set[str] = set()

@@ -300,6 +300,48 @@ def _warnings_block(traces: Sequence[CaseTrace]) -> list[str]:
     return ["## Warnings", "", *[f"- {message}" for message in seen], ""]
 
 
+def _count_rate(n: int, rate: float | None) -> str:
+    return f"{n} ({pct(rate)})"
+
+
+def sufficiency_section(metrics: Metrics) -> str:
+    """S3: the sufficiency check and the typed repair, then the selective accuracy curve. Empty text when no case
+    carries a sufficiency record (the section says so)."""
+    suff = metrics.sufficiency
+    if suff is None:
+        return "No sufficiency check ran in this run (suff.mode off, and not setup s)."
+    rows = [
+        ("cases with the check", str(suff.n_cases)),
+        ("gate 4 fired (abstained before the verdict)", _count_rate(suff.n_gate_fired, suff.gate_fire_rate)),
+        (f"gate 4 false abstention (of {suff.n_gate_denominator} answerable cases)", pct(suff.gate_false_abstention_rate)),
+        ("initial clause gap (before repair)", str(suff.n_initial_gap)),
+        ("repair attempted / successful", f"{suff.n_repair_attempted} / {suff.n_repair_success} "
+                                          f"({pct(suff.repair_success_rate)} success)"),
+        ("repaired clauses / correct (precision)", f"{suff.n_repairs} / {suff.n_repairs_correct} "
+                                                    f"({pct(suff.repair_precision)})"),
+        ("repaired tokens per attempted case (mean)", "n/a" if suff.repair_tokens_mean is None else f"{suff.repair_tokens_mean:.0f}"),
+        (f"gold clause recall before -> after repair ({suff.n_recall_cases} cases)",
+         f"{pct(suff.context_recall_before)} -> {pct(suff.context_recall_after)}"),
+        ("graph-recoverable misses recovered by repair",
+         f"{suff.n_recovered} of {suff.n_recoverable_before} ({pct(suff.recovered_recoverable_share)})"),
+        ("rater calls per case (mean)", "n/a" if suff.rater_calls_mean is None else f"{suff.rater_calls_mean:.2f}"),
+        ("rater latency per case, ms (mean)", "n/a" if suff.latency_ms_mean is None else f"{suff.latency_ms_mean:.0f}"),
+        ("rater cost per case, USD (mean)", "n/a" if suff.cost_usd_mean is None else f"{suff.cost_usd_mean:.4f}"),
+        ("repairs by missing type", ", ".join(f"{k} {v}" for k, v in sorted(suff.repair_types.items())) or "none"),
+    ]
+    lines = ["| measure | value |", "|---|---|", *(f"| {a} | {b} |" for a, b in rows)]
+    if metrics.selective:
+        lines += ["", "Selective accuracy (coverage and accuracy by tau; suff on applies gate 4 too):", "",
+                  "| tau | suff | coverage | accuracy | answered | abstained | unknown |", "|---|---|---|---|---|---|---|"]
+        for point in metrics.selective:
+            lines.append(
+                f"| {point.tau:.2f} | {'on' if point.suff else 'off'} | {pct(point.coverage)} | {pct(point.accuracy)} "
+                f"| {point.n_answered} | {point.n_abstained} | {point.n_unknown} |"
+            )
+        lines.append("Unknown cases had no verdict call in this run, so their answer at that tau is not known (no re-run).")
+    return "\n".join(lines)
+
+
 def render_summary(
     run_id: str,
     traces: Sequence[CaseTrace],
@@ -342,6 +384,10 @@ def render_summary(
         "## Expansion contribution (setup d)",
         "",
         via_table(metrics),
+        "",
+        "## Sufficiency check (gate 4) and typed repair",
+        "",
+        sufficiency_section(metrics),
         "",
         "## Verdict confusion matrix",
         "",

@@ -68,6 +68,62 @@ def render_expansions(
     return "\n".join(lines)
 
 
+def render_prechecks(checks: Sequence, title: str = "Pre-checks") -> str:  # noqa: ANN001 - sufficiency.PreCheck
+    """The deterministic pre-checks, one line each, with every flagged item below it (no model call behind them)."""
+    lines = [f"{title} (deterministic, no model call):"]
+    if not checks:
+        lines.append("  none (suff.prechecks is off)")
+    for check in checks:
+        if not check.evaluated:
+            lines.append(f"  {check.name}: not evaluated - {check.detail}")
+            continue
+        state = "ok" if check.ok else "FLAG"
+        lines.append(f"  {check.name}: {state} - {check.detail}")
+        for item in check.missing:
+            hints = f" (hint {', '.join(item.hint_clause_ids)})" if item.hint_clause_ids else ""
+            lines.append(f"      missing {item.type}: {item.what}{hints}")
+            if item.search_query:
+                lines.append(f'        query: "{item.search_query}"')
+    return "\n".join(lines)
+
+
+def render_sufficiency(trace, clauses: dict[str, ClauseRow]) -> str:  # noqa: ANN001 - sufficiency.SufficiencyTrace
+    """Setup s / suff.mode on: pre-checks, the rater's typed gaps (round 0), the repairs with their routes, the re-check
+    (round 1), what is left, and gate 4. Repaired clauses carry via REPAIR:<type> in the context."""
+    lines = [f"Sufficiency check (mode {trace.mode}, repair {'on' if trace.repair else 'off'}):"]
+    lines.extend("  " + line for line in render_prechecks(trace.prechecks).splitlines())
+    if trace.round0 is not None:
+        verdict = "sufficient" if trace.round0.sufficient else "insufficient"
+        lines.append(f"  Rater round 0: {verdict} - {trace.round0.reason}")
+        for item in trace.round0.missing:
+            lines.append(f"      missing {item.type}: {item.what}")
+            if item.search_query:
+                lines.append(f'        query: "{item.search_query}"')
+    if trace.repairs:
+        lines.append(f"  Repairs: {len(trace.repairs)} clause(s), {trace.repair_tokens} tokens")
+        for record in trace.repairs:
+            clause = clauses.get(record.clause_id)
+            heading = clause.heading if clause is not None else "(not in clause table)"
+            lines.append(f"    + {record.clause_id} | {_pages(clause)} | {heading}")
+            lines.append(f"        via {record.via} | route {record.route} | {record.tokens} tokens | for {record.type}")
+    elif trace.round0 is not None or trace.prechecks:
+        lines.append("  Repairs: none")
+    if trace.round1 is not None:
+        verdict = "sufficient" if trace.round1.sufficient else "insufficient"
+        lines.append(f"  Rater round 1 (after repair): {verdict} - {trace.round1.reason}")
+    if trace.prechecks_after is not None:
+        flagged = [c.name for c in trace.prechecks_after if c.evaluated and not c.ok]
+        lines.append(f"  Pre-checks after repair: {', '.join(flagged) if flagged else 'all ok'}")
+    if trace.gaps:
+        lines.append("  Clause gaps left: " + "; ".join(f"{g.type}: {g.what}" for g in trace.gaps))
+    else:
+        lines.append("  Clause gaps left: none")
+    if trace.facts_missing:
+        lines.append("  Missing user facts (reported, never blocking): " + "; ".join(f.what for f in trace.facts_missing))
+    lines.append(f"  {trace.gate.name}: {'FIRED' if trace.gate.fired else 'passed'} - {trace.gate.reason}")
+    return "\n".join(lines)
+
+
 def _mark(checked_status: str, score: float) -> str:
     """Verification mark shown after each finding: the band and the score (plain text, no symbols)."""
     return f"[{checked_status} {score:.0f}]"
@@ -110,6 +166,10 @@ def render_answer(
         ids = ", ".join(step.clause_ids) or "no clause"
         lines.append(f"  {index}. {step.step} [{ids}]: {step.note}")
     lines.append("")
+
+    if answer.sufficiency is not None:
+        lines.append(render_sufficiency(answer.sufficiency.trace, clauses))
+        lines.append("")
 
     shown_verdict = answer.verdict
     if answer.model_verdict is not None and answer.model_verdict != answer.verdict:

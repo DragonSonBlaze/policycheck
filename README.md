@@ -12,7 +12,8 @@ Claims get rejected over clauses people never read: waiting periods, room-rent s
 | Cleaning (positional header/footer removal, two-column order), clause segmentation incl. tables and per-cell list items | First live runs (no LLM call has been made yet) |
 | **Dual index:** bge-base dense in pgvector (exact) + own BM25 per policy, fused with RRF; cross-encoder reranker | Hand-check edge precision (`policycheck edges sample`) |
 | **Clause dependency graph** (overrides, exceptions, definitions, notes, tables, list PART_OF links) and dependency-closed retrieval ([docs/LINKING.md](docs/LINKING.md)) | Tune abstention τ and the expansion budget on dev |
-| LLM facet extraction, structured reasoning, verdict with verified quotes, deterministic cost math, abstention gates, confidence levels | Learned edge weights (gated behind the Phase-0 gap measurement) |
+| LLM facet extraction, structured reasoning, verdict with verified quotes, deterministic cost math, abstention gates, confidence levels |
+| **Sufficiency-guided typed repair (setup s):** checks whether the context can decide the claim, names the missing clause type, repairs it along the matching graph edge, else abstains with the reason | Learned edge weights (gated behind the Phase-0 gap measurement) |
 | Evaluation: rank logs, Phase-0 gap metrics, token-matched / long-context / agentic baselines, LLM judge + kappa, bootstrap CIs, k-sweep | Document enrichment (questions per chunk, medical-term normalisation) |
 | FastAPI with streamed stages + React UI + policy comparison | |
 

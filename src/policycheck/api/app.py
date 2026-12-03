@@ -30,7 +30,7 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-SetupName = Literal["a0", "a", "b", "c", "d"]
+SetupName = Literal["a0", "a", "b", "c", "d", "s"]
 
 
 class AskRequest(BaseModel):

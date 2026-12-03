@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 
 from policycheck.config import Settings
 from policycheck.eval.gap import GapSummary, gap_summary
+from policycheck.eval.selective import SelectivePoint, selective_points
+from policycheck.eval.suffmetrics import SufficiencySummary, sufficiency_summary
 from policycheck.eval.stats import metric_intervals
 from policycheck.eval.trace import CaseTrace
 from policycheck.answer.abstain import ABSTAIN
@@ -296,6 +298,10 @@ class Metrics(BaseModel):
     # gap: the Phase-0 gap of the run (gap.py). Both are computed from the traces alone.
     ci: dict[str, list[float]] = Field(default_factory=dict)
     gap: GapSummary | None = None
+    # S3 sufficiency check (gate 4) and typed repair: None when no case carries a sufficiency record. selective: the
+    # accuracy-versus-coverage curve over tau and gate 4 (eval/selective.py), empty without reranker scores.
+    sufficiency: SufficiencySummary | None = None
+    selective: list[SelectivePoint] = Field(default_factory=list)
 
 
 def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
@@ -470,6 +476,8 @@ def compute_metrics(traces: Sequence[CaseTrace], settings: Settings) -> Metrics:
         per_category=per_category,
         ci=metric_intervals(ok, resamples=settings.eval.bootstrap_resamples, seed=settings.eval.bootstrap_seed),
         gap=gap_summary(ok, settings.eval.gap_go_threshold),
+        sufficiency=sufficiency_summary(ok, settings),
+        selective=selective_points(ok),
         **summary,
     )
 

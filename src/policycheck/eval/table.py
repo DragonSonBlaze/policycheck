@@ -14,7 +14,8 @@ from policycheck.eval.trace import CaseTrace
 NO_LABELLED = "no labelled cases"
 HEADER = (
     "| run | setup | recall@5 | recall@10 | verdict accuracy (95% CI) | citation precision | unsupported rate "
-    "| exception recall | tokens/case | latency p50 (ms) | $/case | prompt versions |"
+    "| exception recall | tokens/case | latency p50 (ms) | $/case | prompt versions "
+    "| gate 4 fired | false abstention (gate 4) | repair success | repair precision |"
 )
 
 
@@ -30,6 +31,19 @@ def _prompt_versions(traces: Sequence[CaseTrace]) -> str:
     if first is None:
         return "n/a"
     return ", ".join(f"{name} {version}" for name, version in first.prompt_versions.items()) or "n/a"
+
+
+def _sufficiency_cells(metrics: Metrics) -> list[str]:
+    """S3 columns: gate 4 fired, its false-abstention rate, repair success and repair precision ("n/a" without a check)."""
+    suff = metrics.sufficiency
+    if suff is None:
+        return ["n/a", "n/a", "n/a", "n/a"]
+    return [
+        pct(suff.gate_fire_rate),
+        pct(suff.gate_false_abstention_rate),
+        pct(suff.repair_success_rate),
+        pct(suff.repair_precision),
+    ]
 
 
 def _row(run_id: str, traces: Sequence[CaseTrace], metrics: Metrics) -> str:
@@ -52,6 +66,7 @@ def _row(run_id: str, traces: Sequence[CaseTrace], metrics: Metrics) -> str:
         "n/a" if total is None else f"{total:.0f}",
         f"{metrics.usage['cost_usd'] / n:.4f}" if n else "n/a",
         _prompt_versions(traces),
+        *_sufficiency_cells(metrics),
     ]
     return "| " + " | ".join(cells) + " |"
 
@@ -74,4 +89,4 @@ def results_table(run_ids: Sequence[str] | None, settings: Settings, results_roo
         "tokens/case: input + output + cache-read tokens per labelled case. latency p50: total stage, per case.",
         "$/case: estimated from config.yaml prices. CIs are bootstrap 95% over cases.",
     ]
-    return "\n".join([HEADER, "|" + "---|" * 12, *rows, "", *notes])
+    return "\n".join([HEADER, "|" + "---|" * 16, *rows, "", *notes])

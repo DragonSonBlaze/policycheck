@@ -1,6 +1,6 @@
 // Shapes of the API responses and of the /api/ask stage events (see src/policycheck/api/ask.py).
 
-export type Setup = 'a0' | 'a' | 'b' | 'c' | 'd'
+export type Setup = 'a0' | 'a' | 'b' | 'c' | 'd' | 's'
 
 export const SETUPS: { value: Setup; label: string }[] = [
   { value: 'a0', label: 'a0: raw scenario, no facets' },
@@ -8,6 +8,7 @@ export const SETUPS: { value: Setup; label: string }[] = [
   { value: 'b', label: 'b: a + BM25 (RRF)' },
   { value: 'c', label: 'c: b + reranker' },
   { value: 'd', label: 'd: c + dependency expansion' },
+  { value: 's', label: 's: d + sufficiency check and typed repair' },
 ]
 
 export interface Policy {
@@ -73,6 +74,56 @@ export interface InlineNote {
 export interface ExpansionsEvent {
   items: ExpansionItem[]
   inline_notes: InlineNote[]
+}
+
+// S1-S2: the sufficiency check. Pre-checks are deterministic; the rater's gaps are typed (fact gaps are never blocking).
+export interface SufficiencyMissing {
+  type: 'primary' | 'definition' | 'exception' | 'table' | 'list_item' | 'fact'
+  what: string
+  search_query: string
+  hint_clause_ids: string[]
+}
+
+export interface PreCheckItem {
+  name: string
+  evaluated: boolean
+  ok: boolean
+  detail: string
+  clause_ids: string[]
+  missing: SufficiencyMissing[]
+}
+
+export interface RaterOutput {
+  sufficient: boolean
+  missing: SufficiencyMissing[]
+  reason: string
+}
+
+export interface RepairItem {
+  type: string
+  clause_id: string
+  route: string
+  via: string
+  tokens: number
+  query: string
+  what: string
+  heading: string | null
+  page_start: number | null
+}
+
+export interface SufficiencyEvent {
+  mode: string
+  repair: boolean
+  sufficient: boolean
+  prechecks: PreCheckItem[]
+  round0: RaterOutput | null
+  repairs: RepairItem[]
+  repair_tokens: number
+  prechecks_after: PreCheckItem[] | null
+  round1: RaterOutput | null
+  gaps: SufficiencyMissing[]
+  facts_missing: SufficiencyMissing[]
+  gate: Gate
 }
 
 export interface ReasoningStep {
@@ -186,6 +237,7 @@ export interface EventMap {
   facts: FactsEvent
   clauses: { items: ClauseItem[] }
   expansions: ExpansionsEvent
+  sufficiency: SufficiencyEvent
   reasoning: ReasoningEvent
   verdict: VerdictEvent
   cost: CostEvent

@@ -13,6 +13,7 @@ from policycheck.answer.abstain import GateResult
 from policycheck.answer.confidence import Confidence
 from policycheck.answer.costmath import CostResult
 from policycheck.answer.verdict import Finding, ReasoningStep
+from policycheck.answer.sufficiency import SufficiencyTrace
 from policycheck.answer.verify import CheckedFinding
 from policycheck.llm.client import CallMeta
 from policycheck.llm.provenance import Provenance
@@ -116,6 +117,8 @@ class CaseTrace(BaseModel):
     agent_tool_calls: list[dict] = Field(default_factory=list)
     agent_fetched_clause_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # S1-S3: the sufficiency check (pre-checks, rater round 0 and round 1, repairs, gate 4). None when it did not run.
+    sufficiency: SufficiencyTrace | None = None
 
     def cited_clause_ids(self) -> list[str]:
         """Clause ids the answer cites (supporting findings only: verified or partial quotes), unique, in order."""

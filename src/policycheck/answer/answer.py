@@ -3,11 +3,12 @@ the cost math and the confidence level. Used by `ask` and by the eval runner, so
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from pydantic import BaseModel, Field
 
 from policycheck.answer.abstain import ABSTAIN, GateResult, citation_gate, model_gate, retrieval_gate
+from policycheck.answer.sufficiency import SufficiencyRun
 from policycheck.answer.confidence import Confidence, ConfidenceSignals, confidence
 from policycheck.answer.context import ClauseRow
 from policycheck.answer.costmath import CostResult, compute_cost
@@ -38,6 +39,8 @@ class AnswerResult(BaseModel):
     confidence: Confidence
     meta: CallMeta | None = None
     context_clause_ids: list[str] = Field(default_factory=list)
+    # S1: the sufficiency check of this claim (None when suff.mode is off or the setup does not run it).
+    sufficiency: SufficiencyRun | None = None
 
     def verified_clause_ids(self) -> list[str]:
         """Clause ids of the findings whose quote verified (score >= 90), unique, in order."""
@@ -98,11 +101,13 @@ def answer_claim(
     settings: Settings,
     dependency_tags: bool = False,
     prebuilt_user: str | list[dict] | None = None,
+    sufficiency: Callable[[list[ClauseRow]], SufficiencyRun] | None = None,
 ) -> AnswerResult:
     """The answer for one claim. rerank_scores: clause_id -> reranker score when the setup has one, else None.
-    When gate 1 fires the verdict call is not made (meta is None)."""
+    When gate 1 fires the verdict call is not made (meta is None). sufficiency (S1-S2) is the check of the context
+    (sufficiency.sufficiency_hook); it runs after gate 1 and before the verdict call. Its rows (with any repairs)
+    replace the context. In gate mode an insufficient context abstains before the verdict call (gate 4)."""
     cfg = settings.answer
-    texts = {row.clause_id: row.text for row in rows}
     context_ids = [row.clause_id for row in rows]
     primary_scores = _primary_scores(primary_ids, rerank_scores)
     gate1 = retrieval_gate(primary_scores, cfg.tau)
@@ -119,6 +124,27 @@ def answer_claim(
             context_clause_ids=context_ids,
         )
 
+    suff_run: SufficiencyRun | None = None
+    if sufficiency is not None:
+        suff_run = sufficiency(list(rows))
+        rows = suff_run.rows
+        context_ids = [row.clause_id for row in rows]
+        if suff_run.gate.fired:
+            gates = [gate1, GateResult(name="gate2_model", evaluated=False, fired=False, reason="not evaluated: no model call"),
+                     GateResult(name="gate3_citations", evaluated=False, fired=False, reason="not evaluated: no model call"),
+                     suff_run.gate]
+            signals = _signals(primary_scores, facet_types, [], [], expansions, abstained=True)
+            return AnswerResult(
+                verdict=ABSTAIN,
+                summary=f"Abstained before the verdict call: {suff_run.gate.reason}.",
+                reasoning_enabled=cfg.reasoning,
+                gates=gates,
+                confidence=confidence(signals),
+                context_clause_ids=context_ids,
+                sufficiency=suff_run,
+            )
+
+    texts = {row.clause_id: row.text for row in rows}
     run = run_verdict(
         scenario,
         facts,
@@ -136,6 +162,12 @@ def answer_claim(
     abstained = verdict == ABSTAIN
     cost = None if abstained else _cost(facts, output.params, [row.text for row in rows])
     signals = _signals(primary_scores, facet_types, checked, supporting, expansions, abstained=abstained)
+    gates = [gate1, gate2, gate3]
+    missing_facts = output.missing_facts
+    if suff_run is not None:
+        gates.append(suff_run.gate)
+        facts_gap = [item.what for item in suff_run.trace.facts_missing]
+        missing_facts = list(dict.fromkeys([*output.missing_facts, *facts_gap]))
     return AnswerResult(
         verdict=verdict,
         model_verdict=output.verdict,
@@ -146,10 +178,11 @@ def answer_claim(
         findings=supporting,
         dropped_findings=run.dropped_findings,
         params=output.params,
-        missing_facts=output.missing_facts,
+        missing_facts=missing_facts,
         cost=cost,
-        gates=[gate1, gate2, gate3],
+        gates=gates,
         confidence=confidence(signals),
         meta=run.meta,
         context_clause_ids=context_ids,
+        sufficiency=suff_run,
     )

@@ -18,9 +18,13 @@ from pathlib import Path
 from policycheck.eval.judge import JudgeCase
 
 SAMPLE_CSV = "judge_sample.csv"
+# S3: the sufficiency rater of the run (setup s or suff.mode on), labelled by a person in rater_sample.csv.
+RATER_SAMPLE_CSV = "rater_sample.csv"
 FAITHFULNESS = "faithfulness"
 SUFFICIENT = "sufficient_context"
+RATER = "sufficiency_rater"
 JUDGE_TYPES: tuple[str, ...] = (FAITHFULNESS, SUFFICIENT)
+ALL_TYPES: tuple[str, ...] = (*JUDGE_TYPES, RATER)
 SAMPLE_COLUMNS: tuple[str, ...] = (
     "judge_type", "item_id", "case_id", "policy_id", "clause_ids", "text", "judge_label", "reason", "human",
 )
@@ -55,6 +59,37 @@ def pool_items(cases: Sequence[JudgeCase]) -> dict[str, list[dict[str, str]]]:
                 "human": "",
             })
     return pools
+
+
+def rater_items(traces: Sequence[object]) -> list[dict[str, str]]:
+    """One item per trace that carries a sufficiency record: the rater's final decision (sufficient or insufficient
+    for the clause gaps), with the context it judged. Traces are CaseTrace objects (kept untyped to avoid an import)."""
+    items: list[dict[str, str]] = []
+    for trace in traces:
+        suff = getattr(trace, "sufficiency", None)
+        if suff is None or getattr(trace, "status", None) != "ok":
+            continue
+        last = suff.round1 if suff.round1 is not None else suff.round0
+        reason = last.reason if last is not None else ""
+        items.append({
+            "judge_type": RATER,
+            "item_id": f"{trace.case_id}#rater",
+            "case_id": trace.case_id,
+            "policy_id": trace.policy_id,
+            "clause_ids": " ".join(suff.context_clause_ids),
+            "text": trace.scenario,
+            "judge_label": "sufficient" if suff.sufficient else "insufficient",
+            "reason": reason,
+            "human": "",
+        })
+    return items
+
+
+def rater_sample_items(items: Sequence[dict[str, str]], n: int, seed: int) -> list[dict[str, str]]:
+    """n rater items drawn with the seed (all of them when there are fewer). Same seed, same sample."""
+    if n < 1:
+        raise ValueError("--n needs a positive integer")
+    return random.Random(seed).sample(list(items), min(n, len(items)))
 
 
 def sample_items(cases: Sequence[JudgeCase], n: int, seed: int) -> list[dict[str, str]]:
@@ -113,7 +148,7 @@ def percent_agreement(pairs: Sequence[tuple[str, str]]) -> float | None:
 def agreement_rows(rows: Sequence[dict[str, str]]) -> dict[str, dict[str, object]]:
     """Per judge type: the labelled pairs (judge, human) that have a human label, the agreement and kappa."""
     out: dict[str, dict[str, object]] = {}
-    for judge_type in JUDGE_TYPES:
+    for judge_type in ALL_TYPES:
         pairs = [
             (row["judge_label"], row["human"].strip())
             for row in rows
@@ -132,7 +167,7 @@ def agreement_table(rows: Sequence[dict[str, str]]) -> str:
     """Markdown table: one row per judge type."""
     stats = agreement_rows(rows)
     lines = ["| judge type | sampled | human-labelled | percent agreement | Cohen's kappa |", "|---|---|---|---|---|"]
-    for judge_type in JUDGE_TYPES:
+    for judge_type in ALL_TYPES:
         row = stats[judge_type]
         agreement = row["agreement"]
         kappa = row["kappa"]

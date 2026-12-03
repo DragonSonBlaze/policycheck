@@ -2,10 +2,12 @@ models:
   facets: claude-haiku-5-5
   verdict: claude-opus-5-5
   judge: claude-sonnet-5-5
+  sufficiency: claude-haiku-5-5
 
 effort:
   facets: low
   verdict: medium
+  sufficiency: low
 
 embedding:
   model: BAAI/bge-base-en-v1.5
@@ -70,6 +72,17 @@ expansion:
 answer:
   reasoning: true
   tau: 0.30
+
+# S1-S2 sufficiency check (docs: agent/SUFFICIENCY_PLAN.md). mode: off | signal | gate. Default off: the other setups
+# are unchanged. Setup s forces gate + repair. min_rerank: facet coverage threshold on the facet's reranker score.
+suff:
+  mode: "off"  # quoted: YAML reads a bare off as false
+  min_rerank: 0.30
+  repair_max_clauses: 4
+  repair_max_tokens: 1500
+  rater_role: sufficiency
+  prechecks: true
+  rater: true
 
 # P3 evaluation (eval/stats.py, eval/gap.py, baselines/). gap_go_threshold is a placeholder decision threshold.
 eval:

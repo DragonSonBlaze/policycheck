@@ -14,11 +14,12 @@ DEFAULT_DATABASE_URL = "postgresql://policycheck:policycheck@localhost:5434/poli
 
 
 class ModelsConfig(BaseModel):
-    """LLM model IDs configured per role."""
+    """LLM model IDs configured per role. sufficiency is the rater of the S1 sufficiency check (default Haiku)."""
 
     facets: str
     verdict: str
     judge: str
+    sufficiency: str = "claude-haiku-5-5"
 
     def __getitem__(self, role: str) -> str:
         return getattr(self, role)
@@ -30,6 +31,7 @@ class EffortConfig(BaseModel):
     facets: str | None = None
     verdict: str | None = None
     judge: str | None = None
+    sufficiency: str | None = None
 
     def get(self, role: str, default: str | None = None) -> str | None:
         return getattr(self, role, default)
@@ -154,6 +156,21 @@ class AnswerConfig(BaseModel):
     tau: float = 0.30
 
 
+class SufficiencyConfig(BaseModel):
+    """S1-S2 sufficiency check. mode: off (no check, nothing changes), signal (check and record only), gate (abstain
+    before the verdict call when clause gaps remain). min_rerank: a facet is covered when a primary clause scores at
+    least this on its own facet query. repair_*: the budget of one typed repair round (setup s). prechecks and rater
+    switch the two checks on or off (ablations: prechecks only, rater only)."""
+
+    mode: Literal["off", "signal", "gate"] = "off"
+    min_rerank: float = 0.30
+    repair_max_clauses: int = 4
+    repair_max_tokens: int = 1500
+    rater_role: Literal["sufficiency"] = "sufficiency"
+    prechecks: bool = True
+    rater: bool = True
+
+
 class SparseConfig(BaseModel):
     """BM25 parameters (V2 sparse index): Okapi k1 and b."""
 
@@ -205,6 +222,7 @@ class Settings(BaseModel):
     sparse: SparseConfig = Field(default_factory=SparseConfig)
     fusion: FusionConfig = Field(default_factory=FusionConfig)
     rerank: RerankConfig = Field(default_factory=RerankConfig)
+    suff: SufficiencyConfig = Field(default_factory=SufficiencyConfig)
     eval: EvalConfig = Field(default_factory=EvalConfig)
     database_url: str = DEFAULT_DATABASE_URL
     anthropic_api_key: str | None = Field(default=None, repr=False)

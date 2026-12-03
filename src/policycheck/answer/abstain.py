@@ -6,17 +6,20 @@ gate1_retrieval: the best primary clause's reranker score is below answer.tau. T
 gate2_model: the verdict model itself returned insufficient_information.
 gate3_citations: after quote verification no supporting finding remains (every quote failed, or there are no findings),
   so the verdict becomes insufficient_information. Evaluated only when the model answered.
+gate4_sufficiency (S1): the sufficiency check found clause gaps (typed; see answer/sufficiency.py). In gate mode it
+  fires before the verdict call; in signal mode it is recorded and never changes the verdict. Fact gaps never fire it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel
 
 GATE1 = "gate1_retrieval"
 GATE2 = "gate2_model"
 GATE3 = "gate3_citations"
+GATE4 = "gate4_sufficiency"
 ABSTAIN = "insufficient_information"
 
 
@@ -66,3 +69,16 @@ def citation_gate(model_verdict: str, supporting_count: int, findings_count: int
     else:
         reason = f"{supporting_count} supporting finding(s) after quote verification"
     return GateResult(name=GATE3, evaluated=True, fired=fired, reason=reason)
+
+
+def sufficiency_gate(mode: str, gap_descriptions: Sequence[str]) -> GateResult:
+    """gate4: fired only in gate mode and only when clause gaps remain. The reason names each gap in the form
+    "Insufficient: missing <type>: <what>" (the descriptions are built by the caller)."""
+    evaluated = mode != "off"
+    if not gap_descriptions:
+        reason = "sufficient: no clause gap"
+        return GateResult(name=GATE4, evaluated=evaluated, fired=False, reason=reason)
+    reason = "Insufficient: " + "; ".join(gap_descriptions)
+    if mode == "gate":
+        return GateResult(name=GATE4, evaluated=True, fired=True, reason=reason)
+    return GateResult(name=GATE4, evaluated=evaluated, fired=False, reason=f"signal only, verdict unchanged: {reason}")

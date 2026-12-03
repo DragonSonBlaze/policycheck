@@ -25,6 +25,8 @@ from pgvector.psycopg import register_vector
 from policycheck.answer.abstain import retrieval_gate
 from policycheck.answer.answer import AnswerResult, answer_claim
 from policycheck.answer.context import ClauseRow, context_rows, fetch_clauses
+from policycheck.answer.sufficiency import sufficiency_hook
+from policycheck.retrieve.repair import make_db_repairer
 from policycheck.answer.verdict import build_verdict_user_prompt
 from policycheck.baselines.agentic import AGENT_SYSTEM, ToolLoopResult, run_tool_loop
 from policycheck.baselines.longcontext import policy_rows, policy_user_blocks
@@ -43,11 +45,14 @@ from policycheck.index.db import connect
 from policycheck.index.graph import load_graph
 from policycheck.retrieve.pipeline import SETUPS, RetrievalResult, clause_headings, fused_candidates, retrieve
 
-Setup = Literal["a0", "a", "b", "c", "d", "tm", "lc", "agent"]
+Setup = Literal["a0", "a", "b", "c", "d", "s", "tm", "lc", "agent"]
 BASELINE_SETUPS: tuple[str, ...] = ("tm", "lc", "agent")
-ALL_SETUPS: tuple[str, ...] = (*SETUPS, *BASELINE_SETUPS)
-# Setups that retrieve with setup c first: tm re-cuts its list by tokens, agent starts from its primary clauses.
-BASELINE_RETRIEVAL: dict[str, str] = {"tm": "c", "agent": "c"}
+# S1-S3: setup s is setup d (expansion) plus the sufficiency check with typed repair. It is the only setup that repairs.
+SUFFICIENCY_SETUPS: tuple[str, ...] = ("s",)
+ALL_SETUPS: tuple[str, ...] = (*SETUPS, *SUFFICIENCY_SETUPS, *BASELINE_SETUPS)
+# Setups that retrieve with another setup first: tm re-cuts setup c's list by tokens, agent starts from setup c's primary
+# clauses, s retrieves as d.
+BASELINE_RETRIEVAL: dict[str, str] = {"tm": "c", "agent": "c", "s": "d"}
 TRACES_NAME = "traces.jsonl"
 SUMMARY_NAME = "summary.md"
 PROCESSED_CLAUSES = "clauses.jsonl"
@@ -174,8 +179,14 @@ def _retrieval_fields(result: RetrievalResult, settings: Settings) -> dict:
     }
 
 
+def _sufficiency_trace(answer: AnswerResult):  # noqa: ANN202 - SufficiencyTrace | None
+    run = getattr(answer, "sufficiency", None)
+    return None if run is None else run.trace
+
+
 def _verdict_fields(answer: AnswerResult) -> dict:
     return {
+        "sufficiency": _sufficiency_trace(answer),
         "system_verdict": answer.verdict,
         "model_verdict": answer.model_verdict,
         "system_summary": answer.summary,
@@ -345,7 +356,7 @@ def run_case(
 ) -> CaseTrace:
     """Retrieve for one case, then (unless retrieval_only) run the verdict. Errors are recorded, not raised.
     match_contexts (tm only): case_id -> the setup d context to match, read from a run; computed when absent."""
-    base = {**_base_trace(case, run_id, setup), "provenance": build_provenance(settings)}
+    base = {**_base_trace(case, run_id, setup), "provenance": build_provenance(settings, setup=setup)}
     try:
         if setup == LONG_CONTEXT_SETUP:
             return _run_long_context(case, base, settings, conn, retrieval_only, embed_model)
@@ -376,6 +387,17 @@ def run_case(
         verdict_fields: dict = {}
         if not retrieval_only:
             rows = context_rows(conn, primary_ids, expansions) + extra_rows
+            hook = sufficiency_hook(
+                setup=setup,
+                scenario=case.scenario,
+                facts=result.facts,
+                facets=result.facets or [],
+                primary_ids=primary_ids,
+                facet_scores=result.facet_rerank,
+                graph=load_graph(conn, case.policy_id),
+                settings=settings,
+                repairer=make_db_repairer(conn, settings, case.policy_id, embed_model) if setup == "s" else None,
+            )
             started = time.perf_counter()
             answer = answer_claim(
                 case.scenario,
@@ -386,9 +408,15 @@ def run_case(
                 expansions,
                 [f.facet_type for f in result.facets or []],
                 settings,
-                dependency_tags=setup == "d",
+                dependency_tags=setup in ("d", *SUFFICIENCY_SETUPS),
+                sufficiency=hook,
             )
             fields["timings_ms"]["verdict"] = round((time.perf_counter() - started) * 1000, 1)
+            suff_run = getattr(answer, "sufficiency", None)
+            if suff_run is not None:
+                fields["llm_calls"].extend(LlmCall(role="sufficiency", meta=m) for m in suff_run.llm_meta)
+                fields["timings_ms"]["sufficiency"] = suff_run.trace.latency_ms
+                fields["context_clause_ids"] = list(answer.context_clause_ids)
             if answer.meta is not None:
                 fields["llm_calls"].append(LlmCall(role="verdict", meta=answer.meta))
             verdict_fields = _verdict_fields(answer)

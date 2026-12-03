@@ -84,6 +84,7 @@ Retrieval returns chunks. Everything downstream, including the metrics, is at **
 | d [built; base c] | c + cross-ref expansion + abstention gates |
 | LC [built] | no retrieval: the whole policy wording in the prompt, same verdict prompt |
 | tm [built] | token-matched: setup c with final_k raised until it uses as many tokens as d |
+| s [built] | d + sufficiency check (deterministic pre-checks + LLM rater) + one round of typed repair along graph edges; abstains naming the missing clause type ([plan](../agent/SUFFICIENCY_PLAN.md)) |
 | agent [built] | agentic: c's clauses + get_clause / search_clauses tools, max 8 calls |
 
 The facet step, verdict prompt, models and final k are identical across rows, so each comparison isolates one change.
