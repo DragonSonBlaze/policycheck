@@ -11,8 +11,9 @@ import typer
 from pgvector.psycopg import register_vector
 
 from policycheck.answer.context import context_rows, fetch_clauses
-from policycheck.answer.render import TOP_SHOWN, render_expansions, render_retrieval, render_verdict
-from policycheck.answer.verdict import run_verdict
+from policycheck.answer.answer import answer_claim
+from policycheck.answer.render import TOP_SHOWN, render_answer, render_expansions, render_retrieval
+from policycheck.llm.provenance import build_provenance
 from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import CaseError
 from policycheck.eval.labelhelper import (
@@ -23,10 +24,11 @@ from policycheck.eval.labelhelper import (
     format_listing,
     query_tokens,
 )
-from policycheck.eval.runner import compare_runs, run_eval
+from policycheck.eval.runner import compare_runs, run_eval, run_sweep
 from policycheck.index.db import connect
 from policycheck.index.tokenize import tokenize
-from policycheck.retrieve.pipeline import load_facets_file, retrieve
+from policycheck.retrieve.pipeline import fused_candidates, load_facets_file, rerank_texts, retrieve
+from policycheck.retrieve.rerank import CacheStats, rerank
 from policycheck.retrieve.sparse import load_index
 from policycheck.index.load import rebuild as rebuild_index
 from policycheck.ingest.clean import clean_document, render_cleaning_report, write_pages_jsonl
@@ -426,11 +428,13 @@ def index(
 
 
 class SetupChoice(str, Enum):
-    """Retrieval setups: a0 and a (V1), b (V2: a plus BM25 fused by RRF), d (E3: a, or b, plus expansion)."""
+    """Retrieval setups: a0 and a (V1), b (V2: a plus BM25 fused by RRF), c (P1: b plus cross-encoder rerank),
+    d (E3: a, b or c, plus expansion; expansion.base_setup)."""
 
     a0 = "a0"
     a = "a"
     b = "b"
+    c = "c"
     d = "d"
 
 
@@ -479,11 +483,18 @@ def ask(
         context = context_rows(conn, top_ids[:final_k], result.expansions)
         clauses = fetch_clauses(conn, top_ids)
         clauses.update({row.clause_id: row for row in context})
-        if setup.value == "d":
-            typer.echo(render_expansions(result.expansions, clauses, result.inline_notes))
-            typer.echo("")
-        run = run_verdict(scenario, result.facts, context, dependency_tags=setup.value == "d")
-        typer.echo(render_verdict(run, clauses, result.timings_ms))
+        answer = answer_claim(
+            scenario,
+            result.facts,
+            context,
+            top_ids[:final_k],
+            result.rerank_scores or None,
+            result.expansions,
+            [f.facet_type for f in result.facets or []],
+            settings,
+            dependency_tags=setup.value == "d",
+        )
+        typer.echo(render_answer(result, answer, clauses, build_provenance(settings)))
     finally:
         conn.close()
 
@@ -544,6 +555,35 @@ def eval_run(
         typer.echo(f"Wrote {result.run_dir / 'summary.md'}")
 
 
+@eval_app.command("sweep")
+def eval_sweep(
+    setup: SetupChoice = typer.Option(..., "--setup", help="Retrieval setup to sweep, e.g. c."),
+    split: str = typer.Option(..., "--split", help="dev or test."),
+    k: str = typer.Option("3,5,10,20", "--k", help="Comma-separated final_k values to sweep."),
+    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="recall@k only; no verdict call."),
+) -> None:
+    """recall@k and verdict metrics for each final_k: results/<run_id>/k_sweep.csv and summary.md."""
+    if split not in ("dev", "test"):
+        typer.echo(f"ERROR: --split must be dev or test, got {split!r}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        ks = [int(part) for part in k.split(",") if part.strip()]
+    except ValueError as exc:
+        typer.echo(f"ERROR: --k must be a comma-separated list of integers, got {k!r}", err=True)
+        raise typer.Exit(code=2) from exc
+    settings = load_settings()
+    try:
+        result = run_sweep(setup.value, split, ks, retrieval_only=retrieval_only, settings=settings)
+    except (CaseError, FileExistsError, ValueError) as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"run_id: {result.run_id}")
+    for row in result.rows:
+        recall = "n/a" if row["recall_at_k"] is None else f"{row['recall_at_k'] * 100:.1f}%"
+        typer.echo(f"  k={row['k']}: recall@k {recall}, cases with a verdict {row['n_scored']}")
+    typer.echo(f"Wrote {result.run_dir / 'k_sweep.csv'} and {result.run_dir / 'summary.md'}")
+
+
 @eval_app.command("compare")
 def eval_compare(
     run_ids: list[str] = typer.Argument(..., help="Run ids under results/ to compare side by side."),
@@ -585,6 +625,38 @@ def sparse_cmd(
             matched = entry.index.matched_terms(tokens, clause_id)
             typer.echo(f"{rank:>2}. {score:8.4f} {clause_id} | {heading}")
             typer.echo(f"      matched: {', '.join(matched) or '-'}")
+    finally:
+        conn.close()
+
+
+@app.command(name="rerank")
+def rerank_cmd(
+    query: str = typer.Argument(..., help="Query text."),
+    policy: str = typer.Option(..., "--policy", help="policy_id, e.g. hdfc-optima-secure."),
+) -> None:
+    """Debug: BM25 + dense fused top 30 for the query, then the reranker's top 10 with scores."""
+    settings = load_settings()
+    conn = connect(settings.database_url)
+    register_vector(conn)
+    try:
+        if conn.execute("select 1 from policy where policy_id = %s", (policy,)).fetchone() is None:
+            typer.echo(f"ERROR: unknown policy_id {policy!r}", err=True)
+            raise typer.Exit(code=1)
+        pool = fused_candidates(conn, settings, query, policy)
+        fused_rank = {hit.clause_id: hit.rank for hit in pool}
+        texts = rerank_texts(conn, [hit.clause_id for hit in pool])
+        stats = CacheStats()
+        scored = rerank(
+            query, [hit.clause_id for hit in pool], [texts.get(hit.clause_id, "") for hit in pool],
+            settings=settings, stats=stats,
+        )
+        clauses = fetch_clauses(conn, [cid for cid, _ in scored[:10]])
+        typer.echo(f"Fused pool: {len(pool)} clauses (BM25 + dense, RRF k={settings.fusion.rrf_k}); reranker {settings.rerank.model}")
+        typer.echo(f"Rerank cache: {stats.hits} hit(s), {stats.misses} miss(es)")
+        for rank, (clause_id, score) in enumerate(scored[:10], start=1):
+            clause = clauses.get(clause_id)
+            heading = clause.heading if clause is not None else "(not in clause table)"
+            typer.echo(f"{rank:>2}. {score:.4f} fused#{fused_rank[clause_id]:<2} {clause_id} | {heading}")
     finally:
         conn.close()
 

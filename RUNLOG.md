@@ -895,3 +895,59 @@ QUESTIONS: none
 - Edge QA sample: data/processed/edge_qa_after_fix.md (seed 7, 20 per type).
 - Tests: 371 passed, 3 deselected. Updated test_link (container fan-out, table-below), test_refs (acronym/mismatch added; hyphen fixture gets a heading), test_segment (table-row fixture changed to an attribute header; list-grid and numeric-row tests added). No a0/a regression test needed changes.
 - Deviations: base_setup set to b only for the setup-d runs (temporary edit, restored to a). docs/ not updated (out of scope): ARCHITECTURE still lists the old enums.
+
+## STEP P1: reranker, setup c, expansion rel from the reranker, k-sweep
+- Done: src/policycheck/retrieve/rerank.py (CrossEncoder BAAI/bge-reranker-base, lazy load, mps or cpu, max_length 512, batch 16, text cut to 2,000 chars, sigmoid scores; on-disk score cache under .cache/rerank/ keyed by sha256 of model, max_length, query, clause_id and clause text).
+- Done: pipeline.py setup c (b per facet, rerank the fused top 30, per-facet order by reranker score, round-robin merge; RetrievalResult.rerank_scores, fused_per_facet, rerank cache counts, timings "rerank"); setup d on base c (expansion rel = reranker score, max over facets, then min-max over candidates). config: rerank block, expansion.base_setup default c.
+- Done: trace/rank log (reranked_per_facet, fused_pool_clause_ids), metrics (recall@30 of fused pool, latency rows for sparse, fuse, rerank, expand, rerank cache counts), report (sweep table, rank-log reranked column), `eval sweep` (k_sweep.csv, traces_k<k>.jsonl, summary.md), `ask --setup c`, `rerank` debug command.
+- Tests: tests/test_rerank.py, tests/test_retrieve_rerank.py, tests/test_eval_sweep.py, tests/test_eval_latency_p1.py added; tests/test_retrieve_pipeline.py fixture gained fake reranker and BM25 (default base is now c). Full suite: 405 passed, 3 deselected.
+- Real check (no LLM; facets from --facets-file; reranker local): knee, setup c cold: rerank 7315 ms (model load + 90 pairs), warm: rerank 2.6 ms (90 cache hits). Setup c top 10 differs from b: C.t7i14 "Joint replacement surgeries" is b rank 1 and c rank 26 (c rank 11 inside its facet; reranker scores it 0.44 vs Excl02 0.93).
+- Real check setup d (base c), knee: 2 expansions (A.g2.5 via USES_DEFINITION, B.1.1 via REFERS_TO rel 0.21), expand 4977 ms. Protect (hdfc-optima-secure, "Claim for non-medical expenses under the Protect Benefit"): 0 expansions; top 10 dominated by D.t17 numeric table rows (open issue carried from earlier runs).
+- Deviations: rerank cache key includes max_length (in addition to the spec's model, query, clause id and text sha) so a max_length change cannot serve stale scores. Sweep takes no --facets-file (facets come from the LLM cache). Sweep on the dev split was run with --retrieval-only and scored nothing: cases.jsonl has no labelled dev cases yet. No live sweep run.
+
+## STEP P2: answer trust (Part 0: P1 follow-ups; Part 1: quotes, reasoning, cost math, abstention, confidence, provenance)
+
+STEP: P2 (Part 0 and Part 1)
+DONE:
+- Part 0a, PART_OF in-edges: `retrieve/expand.py` takes in-edges of type PART_OF into each primary (list items). At most `expansion.part_of_in_cap` (2) per primary, by relevance (reranker under base c, embedding otherwise). Via PART_OF, evidence = the list item text, path [primary, item]. `config.py`/`config.yaml`: `part_of_in_cap: 2`, PART_OF type cap 1 -> 2. `retrieve/pipeline.py`: under base c a list item is scored on its own heading (`clause_headings`), see deviations.
+- Part 0b, graph cache: `index/graph.py` `load_graph` caches per policy_id; the version is (edge count, total edge text length), one cheap query per call. `clear_graph_cache()`.
+- Part 0c: `tests/test_eval_runner_d.py` uses a fake reranker. `pyproject.toml`: marker `model`, addopts `-m 'not live and not model'`. One `model` test: `tests/test_eval_runner.py::test_retrieval_only_a0_recall_matches_a_direct_db_query` (real bge). `tests/test_label_helper.py` uses a fake encoder (it loaded bge before).
+- `llm/prompt_files.py`: `prompt_version(name, prompts_dir)` = sha256(file text)[:12]. `llm/provenance.py`: `Provenance` (prompt versions for facets and verdict, model ids, sha256 of config.yaml, reasoning flag), recorded in every trace and in summary.md; `eval compare` prints them and warns on a prompt-version difference.
+- `answer/verdict.py`: `ReasoningStep` (5 literal steps, note cut to 60 words), `VerdictOutput.reasoning` first in the schema; `VerdictOutputNoReasoning` for `answer.reasoning: false`; the prompt's steps section is dropped for the ablation. `llm/prompts/verdict.md` explains the 5 steps and the OVERRIDES/EXCEPTION_OF check.
+- `answer/verify.py`: rapidfuzz partial_ratio on normalised text; >=90 verified, 75-90 partial, <75 failed. Failed quotes are not supporting; partial are kept. `CheckedFinding` in the trace.
+- `answer/costmath.py`: `compute_cost(facts, params, clause_texts)` -> `CostResult` (payable_inr, deduction_inr, steps, assumptions, missing, reason). Waiting period, room-rent cap (min of the two caps, proportionate ratio on the whole bill), co-pay, sub-limit; rounding to the nearest rupee at each step.
+- `answer/abstain.py`: gate1 (best primary reranker score < answer.tau 0.30: verdict call skipped), gate2 (model insufficient), gate3 (no supporting finding after verification). Gate results in the trace.
+- `answer/confidence.py`: points rule in the docstring; High needs points >= 6 and max_rerank >= 0.60; abstained is Low.
+- `answer/answer.py`: `answer_claim()` runs gates, verification, cost math and confidence. `eval/runner.py` and `cli.py ask` both use it.
+- `answer/render.py`: `render_answer` in the order facts, clauses (+expansions), reasoning, verdict + confidence + gates, findings with [verified NN] marks, cost math, missing facts, timings + prompt versions.
+- `eval/metrics.py`, `eval/report.py`: quote_verified_rate, abstention_rate, false_abstention_rate, payable_match (within 1%), calibration table; unsupported-answer part 2 uses verified quotes only.
+- Tests: test_costmath.py, test_verify.py, test_abstain.py, test_confidence.py, test_prompt_version.py, test_reasoning_schema.py, test_expand_part_of.py, test_graph_cache.py, test_eval_p2_metrics.py, test_answer_cost.py. Changed: test_eval_runner.py (verbatim quote in the mock; checks the new trace fields), test_eval_runner_d.py (fake reranker), test_label_helper.py (fake encoder).
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 465 passed, 4 deselected (3 live, 1 model). PASS
+- `uv run pytest -q -p no:warnings -m model`: 1 passed (the real embedding model). PASS
+- Knee setup d, retrieval-only, facets file: C.t7i14 "Joint replacement surgeries" via PART_OF -> Excl02 is in the expansions. PASS
+- Costmath on the knee facts: 142857 then 114286 with a 20% co-pay (below). PASS
+- Full `ask` with the verdict call replaced by a canned reply (scratch script outside the repo, no API key): output in the required order. PASS (pipeline only; the canned reply is not a model answer)
+NUMBERS:
+- Knee setup d, retrieval-only: expansions "C.t7i14 via PART_OF Excl02 | score 0.900 | rel 1.00", "C.t7i17 Hysterectomy via PART_OF Excl02 | score 0.532 | rel 0.18", "A.g2.5 via USES_DEFINITION B.1.1.1". 3 added, 165 tokens (before: 2 added, 381 tokens, with B.1.1 REFERS_TO).
+- Expand stage, knee, warm, before: 11.3 and 12.4 ms. After: 11.5, 13.3 and 13.0, 15.8 ms (same order; the extra work is the reranker's cache hits on the new candidates).
+- Expand stage, cold (first call in a process that needs new reranker pairs): 4.1 to 4.7 s, all the cross-encoder model load. That is the 5 s in the plan, and the graph cache does not change it.
+- Graph load per call: rebuilt, 3.3 to 11.2 ms before; cached, 0.7 ms after (first call 4.1 ms).
+- Costmath, knee facts (SI 500000, room rent 7000/day, cap 1% of SI, bill 200000 set by hand, proportionate note):
+  room-rent allowance = min(1.0% of 500000) = 5000 per day
+  proportionate deduction: ratio = 5000 / 7000 = 0.714286; 200000 * ratio = 142857 (deduction 57143)
+  payable_inr 142857; with a 20% co-pay, round(142857 * 0.8) = 114286.
+- Confidence and gates are only computed on the canned reply here, so no calibration number exists yet.
+SKIPPED/DEVIATIONS:
+- PART_OF list items under base c are scored on their own heading, not the full text. The full text (header line repeats the governing rule) ranked the siblings almost at random: for the specified-disease facet, Dilatation and curettage 0.162, Joint replacement 0.124. On the heading alone, Joint replacement scores 0.855 and the others about 0.003. The embedding path (bases a and b) still uses the full chunk text.
+- type_caps PART_OF raised 1 -> 2 so that part_of_in_cap = 2 can apply (the cap is per type across all primaries).
+- Side effect on the knee demo: the new list items push out REFERS_TO B.1.1 (Hospitalization Expenses), which was in the expansion before. Its normalised rel now falls under weak_min_rel or the budget. Not re-tuned.
+- Gate1 needs reranker scores (setup c, or d on base c). Setups a, b and d on base a/b record it as not evaluated.
+- Supporting findings = verified + partial quotes; the unsupported-answer rate counts verified only (as asked). Quote metrics use the checked list.
+- Costmath: the proportionate ratio is applied to the whole bill (assumption recorded). A room-rent excess with no proportionate wording gives payable None (missing), not a guess. Sanity check: numbers not found verbatim in the clause text are listed as assumptions (loose: "1" matches any 1).
+- tau = 0.30 is a starting value, not tuned on dev (no labelled dev cases yet).
+- answer.reasoning false removes the steps section from the prompt as well as the schema field (so the ablation changes the prompt too). The trace records reasoning_enabled.
+- Prompt versions recorded: facets and verdict (the two prompts the eval path loads); link_exception is an ingest prompt.
+- No live LLM call (no API key). The reasoning on/off ablation, the verdict quality and the confidence calibration are not measured.
+- tests/test_eval_runner.py's a0 integration test (real bge) is now deselected by default (the `model` marker), so the default run no longer loads the embedding model.
+QUESTIONS: none

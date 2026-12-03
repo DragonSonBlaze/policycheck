@@ -1,11 +1,12 @@
-"""S8: retrieval pipeline for setups a0 (raw scenario, no LLM), a (LLM facets, dense per facet, merge), b (setup a
-plus BM25 per facet, fused with RRF) and d (setup a, or b when expansion.base_setup is b, then E3 dependency-closed
-expansion over the final_k primary clauses)."""
+"""S8 + P1: retrieval pipeline for setups a0 (raw scenario, no LLM), a (LLM facets, dense per facet, merge), b (setup a
+plus BM25 per facet, fused with RRF), c (setup b plus a cross-encoder rerank of each facet's fused pool, then the
+merge by reranker score) and d (setup a, b or c, selected by expansion.base_setup, then E3 dependency-closed
+expansion over the final_k primary clauses; under base c the expansion rel is the reranker score)."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -22,14 +23,24 @@ from policycheck.index.embed import embed_query, get_model
 from policycheck.llm.client import CallMeta
 from policycheck.retrieve.dense import ClauseHit, search_dense
 from policycheck.index.graph import Graph, load_graph
-from policycheck.retrieve.expand import Expansion, InlineNote, expand, inline_exception_notes
+from policycheck.retrieve.expand import (
+    Expansion,
+    InlineNote,
+    collect_candidates,
+    expand,
+    inline_exception_notes,
+    is_part_of_in,
+)
 from policycheck.retrieve.facets import Facet, Facts, FacetOutput, extract_facets
 from policycheck.retrieve.fuse import rrf
 from policycheck.retrieve.merge import RankedClause, round_robin_merge
-from policycheck.retrieve.sparse import sparse_search
+from policycheck.retrieve.rerank import CacheStats, rerank
+from policycheck.retrieve.sparse import doc_text, sparse_search
 
-Setup = Literal["a0", "a", "b", "d"]
-SETUPS: tuple[Setup, ...] = ("a0", "a", "b", "d")
+Setup = Literal["a0", "a", "b", "c", "d"]
+SETUPS: tuple[Setup, ...] = ("a0", "a", "b", "c", "d")
+# Name of the single pseudo-query under which setup d (base c) passes the facet-max reranker score to expand().
+FACET_MAX_QUERY = "max over facet queries"
 
 
 class RetrievalResult(BaseModel):
@@ -39,11 +50,18 @@ class RetrievalResult(BaseModel):
     facts: Facts | None = None
     facets: list[Facet] | None = None
     ranked: list[RankedClause]
-    # per_facet is the list each facet contributes to the merge: dense for a0/a/d(base a), RRF-fused for b and d(base b).
+    # per_facet is the list each facet contributes to the merge: dense for a0/a/d(base a), RRF-fused for b and d(base b),
+    # reranked (by reranker score) for c and d(base c).
     per_facet: dict[str, list[str]]
-    # Setup b (and d on base b) only: the dense and BM25 lists that were fused. Empty for a0, a and d(base a).
+    # Setups b and c (and d on base b or c): the dense and BM25 lists that were fused. Empty for a0, a and d(base a).
     dense_per_facet: dict[str, list[str]] = Field(default_factory=dict)
     sparse_per_facet: dict[str, list[str]] = Field(default_factory=dict)
+    # The RRF-fused list per facet before any reranking: the candidate pool that the reranker ceiling is measured on.
+    fused_per_facet: dict[str, list[str]] = Field(default_factory=dict)
+    # Setup c (and d on base c) only: clause_id -> reranker score, max over the facets that retrieved it.
+    rerank_scores: dict[str, float] = Field(default_factory=dict)
+    rerank_cache_hits: int = 0
+    rerank_cache_misses: int = 0
     timings_ms: dict[str, float]
     llm_meta: list[CallMeta] = Field(default_factory=list)
     expansions: list[Expansion] = Field(default_factory=list)
@@ -92,8 +110,7 @@ def _chunk_embeddings(db: psycopg.Connection, clause_id: str, cache: dict[str, n
 def _relevance_fn(
     db: psycopg.Connection, query_vectors: dict[str, np.ndarray]
 ) -> Callable[[str, str], float]:
-    """Raw relevance: the max cosine over the clause's chunks. expand() normalises it per case (min-max); the
-    reranker replaces this in V2."""
+    """Raw relevance under base a/b: the max cosine over the clause's chunks. expand() normalises it per case."""
     cache: dict[str, np.ndarray] = {}
 
     def rel(query: str, clause_id: str) -> float:
@@ -103,6 +120,18 @@ def _relevance_fn(
         return float(np.max(matrix @ query_vectors[query]))
 
     return rel
+
+
+def rerank_texts(db: psycopg.Connection, clause_ids: list[str]) -> dict[str, str]:
+    """The reranker input of each clause: its header line plus its text (the same text BM25 indexes)."""
+    if not clause_ids:
+        return {}
+    rows = db.execute(
+        "select c.clause_id, p.product, c.section_path, c.heading, c.text "
+        "from clause c join policy p using (policy_id) where c.clause_id = any(%s)",
+        (list(clause_ids),),
+    ).fetchall()
+    return {str(cid): doc_text(str(prod), str(sec), str(head), str(text)) for cid, prod, sec, head, text in rows}
 
 
 def _clause_types(db: psycopg.Connection, policy_id: str) -> dict[str, str]:
@@ -140,7 +169,7 @@ def _fuse_facet(
     dense_by_facet: dict[str, list[str]],
     sparse_by_facet: dict[str, list[str]],
 ) -> list[ClauseHit]:
-    """Setup b for one facet: BM25 top pool_k, then RRF with the dense list, cut to pool_k. Records both lists."""
+    """Setups b and c, one facet: BM25 top pool_k, then RRF with the dense list, cut to pool_k. Records both lists."""
     pool_k = cfg.retrieval.pool_k
     started = time.perf_counter()
     sparse = sparse_search(query, policy_id, k=pool_k, conn=db, settings=cfg)
@@ -157,6 +186,67 @@ def _fuse_facet(
     return [ClauseHit(clause_id=cid, rank=rank, score=score) for cid, score, rank in fused]
 
 
+def _rerank_facet(
+    db: psycopg.Connection,
+    cfg: Settings,
+    query: str,
+    fused: list[ClauseHit],
+    timings: dict[str, float],
+    stats: CacheStats,
+) -> list[ClauseHit]:
+    """Setup c, one facet: rerank the first rerank.pool_k fused clauses with the facet query. Ordered by score."""
+    pool = fused[: cfg.rerank.pool_k]
+    ids = [h.clause_id for h in pool]
+    texts = rerank_texts(db, ids)
+    started = time.perf_counter()
+    scored = rerank(query, ids, [texts.get(cid, "") for cid in ids], settings=cfg, stats=stats)
+    timings["rerank"] += _elapsed_ms(started)
+    return [ClauseHit(clause_id=cid, rank=i + 1, score=score) for i, (cid, score) in enumerate(scored)]
+
+
+def clause_headings(db: psycopg.Connection, clause_ids: list[str]) -> dict[str, str]:
+    """The heading of each clause. For a list item the heading is its own name (e.g. "Joint replacement surgeries")."""
+    if not clause_ids:
+        return {}
+    rows = db.execute("select clause_id, heading from clause where clause_id = any(%s)", (list(clause_ids),)).fetchall()
+    return {str(cid): str(head) for cid, head in rows}
+
+
+def _rerank_relevance(
+    db: psycopg.Connection,
+    cfg: Settings,
+    queries: list[str],
+    candidate_ids: list[str],
+    stats: CacheStats,
+    list_item_ids: Sequence[str] = (),
+) -> Callable[[str, str], float]:
+    """Setup d on base c: rel for expand() is the reranker score of (facet query, candidate), max over the facets.
+    Scores are computed once per facet query for all candidates, so the cache and batching apply.
+
+    P2: a list item (PART_OF in-edge into a primary) is scored on its own heading. Its header line repeats the
+    governing rule's text, which every sibling shares, so the full text ranks siblings almost at random."""
+    texts = rerank_texts(db, candidate_ids)
+    texts.update(clause_headings(db, list(list_item_ids)))
+    scores: dict[str, dict[str, float]] = {}
+    for query in queries:
+        ranked = rerank(query, candidate_ids, [texts.get(cid, "") for cid in candidate_ids], settings=cfg, stats=stats)
+        scores[query] = dict(ranked)
+
+    def rel(_query: str, clause_id: str) -> float:
+        return max(scores[q].get(clause_id, 0.0) for q in queries)
+
+    return rel
+
+
+def fused_candidates(
+    db: psycopg.Connection, cfg: Settings, query: str, policy_id: str, embed_model: Any | None = None
+) -> list[ClauseHit]:
+    """BM25 + dense fused list for one free-text query (the candidate pool of setup c), for the rerank debug command."""
+    vector = embed_query(query, cfg, model=embed_model)
+    hits = search_dense(db, vector, policy_id, cfg.retrieval.pool_k)
+    return _fuse_facet(db, cfg, query, policy_id, hits, {"sparse": 0.0, "fuse": 0.0}, {}, {})
+
+
 def retrieve(
     scenario: str,
     policy_id: str,
@@ -171,9 +261,10 @@ def retrieve(
     a0: the raw scenario is the single dense query. No LLM call.
     a : the facets LLM call yields facts and queries; each query is searched densely; results are merged.
     b : setup a, but each facet also gets a BM25 list; the two lists are fused with RRF (config fusion.rrf_k).
-    d : setup a (or b, when expansion.base_setup is b), then dependency-closed expansion of the final_k primary
-        clauses over the clause graph.
-    facets_override replaces the facets LLM call (a and d only); used by `ask --facets-file`.
+    c : setup b, then each facet's fused pool (pool_k) is reranked by the cross-encoder with that facet query; the
+        per-facet lists are ordered by reranker score and merged round-robin.
+    d : setup a, b or c (expansion.base_setup), then dependency-closed expansion of the final_k primary clauses.
+    facets_override replaces the facets LLM call (a, b, c and d only); used by `ask --facets-file`.
     """
     if setup not in SETUPS:
         raise ValueError(f"unknown setup {setup!r}; expected one of {SETUPS}")
@@ -181,12 +272,18 @@ def retrieve(
         raise ValueError("facets are used by setups a and d only, not a0")
     cfg = settings or load_settings()
     total_started = time.perf_counter()
+    base = cfg.expansion.base_setup if setup == "d" else setup
+    use_sparse = base in ("b", "c")
+    use_rerank = base == "c"
     timings: dict[str, float] = {"facets": 0.0, "embed": 0.0, "search": 0.0, "merge": 0.0}
-    use_sparse = setup == "b" or (setup == "d" and cfg.expansion.base_setup == "b")
     if use_sparse:
         timings.update({"sparse": 0.0, "fuse": 0.0})
+    if use_rerank:
+        timings["rerank"] = 0.0
     dense_by_facet: dict[str, list[str]] = {}
     sparse_by_facet: dict[str, list[str]] = {}
+    fused_by_facet: dict[str, list[str]] = {}
+    rerank_stats = CacheStats()
     llm_meta: list[CallMeta] = []
 
     facts: Facts | None = None
@@ -225,25 +322,44 @@ def retrieve(
             timings["search"] += _elapsed_ms(started)
             if use_sparse:
                 hits = _fuse_facet(db, cfg, query, policy_id, hits, timings, dense_by_facet, sparse_by_facet)
+                fused_by_facet[query] = [h.clause_id for h in hits]
+            if use_rerank:
+                hits = _rerank_facet(db, cfg, query, hits, timings, rerank_stats)
             per_facet_hits[query] = hits
 
         started = time.perf_counter()
         ranked = round_robin_merge(per_facet_hits, cfg.retrieval.pool_k)
         timings["merge"] = _elapsed_ms(started)
+        rerank_scores: dict[str, float] = {}
+        if use_rerank:
+            for hits in per_facet_hits.values():
+                for hit in hits:
+                    rerank_scores[hit.clause_id] = max(hit.score, rerank_scores.get(hit.clause_id, 0.0))
 
         if setup == "d":
             started = time.perf_counter()
             primary = [item.clause_id for item in ranked[: cfg.retrieval.final_k]]
             graph: Graph = load_graph(db, policy_id)
+            clause_types = _clause_types(db, policy_id)
             token_count = _token_fn(db, cfg, embed_model)
+            if use_rerank:
+                candidates_map = collect_candidates(primary, graph, cfg.expansion, clause_types)
+                items = [cid for cid, cand in candidates_map.items() if is_part_of_in(cand)]
+                relevance = _rerank_relevance(
+                    db, cfg, queries, list(candidates_map), rerank_stats, list_item_ids=items
+                )
+                rel_queries = [FACET_MAX_QUERY]
+            else:
+                relevance = _relevance_fn(db, query_vectors)
+                rel_queries = queries
             expansions = expand(
                 primary,
                 graph,
-                queries,
+                rel_queries,
                 cfg.expansion,
-                relevance=_relevance_fn(db, query_vectors),
+                relevance=relevance,
                 token_count=token_count,
-                clause_types=_clause_types(db, policy_id),
+                clause_types=clause_types,
             )
             primary_rows = fetch_clauses(db, primary)
             inline_notes = inline_exception_notes(
@@ -255,7 +371,7 @@ def retrieve(
             timings["expand"] = _elapsed_ms(started)
 
     timings["total"] = _elapsed_ms(total_started)
-    for key in ("embed", "search", "sparse", "fuse"):
+    for key in ("embed", "search", "sparse", "fuse", "rerank"):
         if key in timings:
             timings[key] = round(timings[key], 1)
 
@@ -267,6 +383,10 @@ def retrieve(
         per_facet={q: [h.clause_id for h in hits] for q, hits in per_facet_hits.items()},
         dense_per_facet=dense_by_facet,
         sparse_per_facet=sparse_by_facet,
+        fused_per_facet=fused_by_facet,
+        rerank_scores=rerank_scores,
+        rerank_cache_hits=rerank_stats.hits,
+        rerank_cache_misses=rerank_stats.misses,
         timings_ms=timings,
         llm_meta=llm_meta,
         expansions=expansions,

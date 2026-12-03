@@ -28,15 +28,19 @@ sparse:
 fusion:
   rrf_k: 60
 
+# P1 setup c: each facet's fused pool (pool_k) is reranked by a cross-encoder; cached under .cache/rerank/.
+rerank: {model: BAAI/bge-reranker-base, pool_k: 30, max_length: 512, batch_size: 16}
+
 # E3 setup d: dependency-closed expansion over the clause graph (docs/LINKING.md, Retrieval).
 # Ablations: use_in_edges: false, or narrow types_enabled (e.g. [REFERS_TO] for "c + REFERS_TO").
 expansion:
-  base_setup: a  # setup d starts from "a" (dense) or "b" (dense + BM25 via RRF)
+  base_setup: c  # setup d starts from "a" (dense), "b" (dense + BM25 via RRF) or "c" (b + cross-encoder rerank)
   max_clauses: 8
   max_tokens: 3000
   must_include_max: 3
   weak_types: [REFERS_TO, LIMITED_BY_TABLE, USES_DEFINITION]
   weak_min_rel: 0.2
+  part_of_in_cap: 2  # P2: PART_OF in-edges (list items) into each primary clause, by relevance
   second_hop_types: [OVERRIDES, EXCEPTION_OF]
   # Per-type caps inside the budget (0 = off). OVERRIDES, EXCEPTION_OF and SUBJECT_TO are uncapped.
   type_caps:
@@ -46,7 +50,7 @@ expansion:
     LIMITED_BY_TABLE: 3
     REFERS_TO: 3
     SUMMARISED_BY: 0
-    PART_OF: 1
+    PART_OF: 2
   use_in_edges: true
   types_enabled: [OVERRIDES, EXCEPTION_OF, SUBJECT_TO, USES_DEFINITION, HAS_NOTE, PARENT_CONTEXT, LIMITED_BY_TABLE, REFERS_TO, SUMMARISED_BY, PART_OF]
   weights:
@@ -60,6 +64,12 @@ expansion:
     PARENT_CONTEXT: 0.4
     SUMMARISED_BY: 0.2
     PART_OF: 0.9
+
+# P2 answer trust. reasoning: false = ablation without the structured reasoning field. tau: gate1 threshold on the
+# best primary reranker score (tuned on dev later; 0.30 is a starting value, not a tuned one).
+answer:
+  reasoning: true
+  tau: 0.30
 
 paths:
   raw: data/raw

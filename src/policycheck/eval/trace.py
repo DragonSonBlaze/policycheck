@@ -9,8 +9,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from policycheck.answer.verdict import Finding
+from policycheck.answer.abstain import GateResult
+from policycheck.answer.confidence import Confidence
+from policycheck.answer.costmath import CostResult
+from policycheck.answer.verdict import Finding, ReasoningStep
+from policycheck.answer.verify import CheckedFinding
 from policycheck.llm.client import CallMeta
+from policycheck.llm.provenance import Provenance
 from policycheck.retrieve.expand import Expansion
 
 Status = Literal["ok", "dry_run", "error"]
@@ -29,6 +34,8 @@ class RankEntry(BaseModel):
     in_final_context: bool
     sparse_per_facet: dict[str, int | None] = Field(default_factory=dict)
     fused_per_facet: dict[str, int | None] = Field(default_factory=dict)
+    # Setup c (and d on base c): the rank in each facet's list after reranking, by reranker score.
+    reranked_per_facet: dict[str, int | None] = Field(default_factory=dict)
 
 
 class LlmCall(BaseModel):
@@ -78,7 +85,35 @@ class CaseTrace(BaseModel):
     expansions: list[Expansion] = Field(default_factory=list)
     expansion_tokens: int = 0
     dependency_clause_types: dict[str, str] = Field(default_factory=dict)
+    # P1: the RRF-fused candidate pool (union over facets, before reranking) and the reranker cache counts of the run.
+    fused_pool_clause_ids: list[str] = Field(default_factory=list)
+    rerank_scores: dict[str, float] = Field(default_factory=dict)
+    rerank_cache_hits: int = 0
+    rerank_cache_misses: int = 0
+    # P2: the model's answer before the gates (model_verdict; system_verdict is the final one), the reasoning steps,
+    # every quote with its band (checked_findings; findings holds the supporting ones), gate results, the cost math,
+    # the confidence and what produced the run (prompt versions, model ids, config hash).
+    model_verdict: str | None = None
+    reasoning: list[ReasoningStep] = Field(default_factory=list)
+    reasoning_enabled: bool | None = None
+    checked_findings: list[CheckedFinding] = Field(default_factory=list)
+    gates: list[GateResult] = Field(default_factory=list)
+    cost: CostResult | None = None
+    confidence: Confidence | None = None
+    provenance: Provenance | None = None
 
     def cited_clause_ids(self) -> list[str]:
-        """Clause ids the answer cites (kept findings only), unique, in finding order."""
+        """Clause ids the answer cites (supporting findings only: verified or partial quotes), unique, in order."""
         return list(dict.fromkeys(f.clause_id for f in self.findings))
+
+    def verified_clause_ids(self) -> list[str]:
+        """Clause ids of findings whose quote verified (score >= 90). Traces written before P2 have no checked list,
+        so their supporting findings stand in for it."""
+        if not self.checked_findings:
+            return self.cited_clause_ids()
+        return list(dict.fromkeys(c.finding.clause_id for c in self.checked_findings if c.status == "verified"))
+
+    def quote_counts(self) -> tuple[int, int]:
+        """(verified quotes, checked quotes) for the trace. (0, 0) when nothing was checked."""
+        checked = self.checked_findings
+        return sum(1 for c in checked if c.status == "verified"), len(checked)

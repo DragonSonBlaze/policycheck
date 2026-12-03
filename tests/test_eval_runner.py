@@ -134,6 +134,7 @@ def test_dry_run_with_drafts_writes_traces_and_makes_no_retrieval_or_llm_call(
     assert not (run.run_dir / "summary.md").exists()
 
 
+@pytest.mark.model  # the one integration test that loads the real embedding model (deselected by default)
 def test_retrieval_only_a0_recall_matches_a_direct_db_query(
     tmp_path: Path, db: psycopg.Connection
 ) -> None:
@@ -203,13 +204,17 @@ def test_setup_a_with_mocked_facets_and_verdict_writes_full_trace(
         calls.append(role)
         return facet_output, CallMeta(model="claude-haiku-5-5", input_tokens=500, output_tokens=100)
 
+    # P2: the quote must be verbatim in the clause (quote verification), so take the first words of its text.
+    clause_text = db.execute("select text from clause where clause_id = %s", (clause_id,)).fetchone()[0]
+    verbatim = " ".join(clause_text.split())[:60]
+
     def fake_verdict(role: str, system: str, user: str, schema: type, max_tokens: int = 0) -> tuple[Any, CallMeta]:
         calls.append(role)
         output = VerdictOutput(
             verdict="covered",
             summary="Covered as worded.",
             findings=[
-                Finding(facet_type="definition", clause_id=clause_id, effect="covers", quote="q", explanation="e"),
+                Finding(facet_type="definition", clause_id=clause_id, effect="covers", quote=verbatim, explanation="e"),
                 Finding(
                     facet_type="copay",
                     clause_id=f"{POLICY}:wording:ZZ.9",
@@ -250,6 +255,9 @@ def test_setup_a_with_mocked_facets_and_verdict_writes_full_trace(
     assert [f.clause_id for f in trace.findings] == [clause_id]
     assert [f.clause_id for f in trace.dropped_findings] == [f"{POLICY}:wording:ZZ.9"]
     assert trace.system_verdict == "covered"
+    assert [c.status for c in trace.checked_findings] == ["verified"]
+    assert trace.provenance is not None and set(trace.provenance.prompt_versions) == {"facets", "verdict"}
+    assert trace.reasoning_enabled is True
     assert trace.rank_log[0].per_facet.keys() == set(queries)
     summary = (run.run_dir / "summary.md").read_text(encoding="utf-8")
     assert "Verdict confusion matrix" in summary

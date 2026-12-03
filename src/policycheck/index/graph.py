@@ -44,8 +44,39 @@ def _filter(edges: list[Edge], types: Iterable[str] | None) -> list[Edge]:
     return [e for e in edges if e.type in wanted]
 
 
+# P2 (Part 0b): the loaded graph per policy, reused while the policy's edge set is unchanged. The version is the edge
+# count and the total text length of the edges, read with one cheap query per call.
+_GRAPH_CACHE: dict[str, tuple[tuple[int, int], Graph]] = {}
+
+
+def clear_graph_cache() -> None:
+    """Drop every cached graph (tests, and after a re-index in the same process)."""
+    _GRAPH_CACHE.clear()
+
+
+def graph_version(conn: psycopg.Connection, policy_id: str) -> tuple[int, int]:
+    """(edge count, total length of the edge fields) for the policy's source clauses."""
+    row = conn.execute(
+        "select count(*), coalesce(sum(length(e.src) + length(e.dst) + length(e.type) + length(e.evidence)), 0) "
+        "from clause_edge e join clause c on c.clause_id = e.src where c.policy_id = %s",
+        (policy_id,),
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
 def load_graph(conn: psycopg.Connection, policy_id: str) -> Graph:
-    """Edges whose source belongs to policy_id (the table holds same-policy edges only, CIS -> wording included)."""
+    """Edges whose source belongs to policy_id (the table holds same-policy edges only, CIS -> wording included).
+    Cached per policy_id; a changed edge count or text length reloads it."""
+    version = graph_version(conn, policy_id)
+    cached = _GRAPH_CACHE.get(policy_id)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    graph = _build_graph(conn, policy_id)
+    _GRAPH_CACHE[policy_id] = (version, graph)
+    return graph
+
+
+def _build_graph(conn: psycopg.Connection, policy_id: str) -> Graph:
     graph = Graph(policy_id=policy_id)
     rows = conn.execute(
         "select e.src, e.dst, e.type, e.evidence, e.method, e.confidence "

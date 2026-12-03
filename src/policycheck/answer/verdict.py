@@ -5,7 +5,7 @@ from __future__ import annotations
 from html import escape
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from policycheck.answer.context import ClauseRow
 from policycheck.llm.client import CallMeta, call_structured
@@ -13,9 +13,27 @@ from policycheck.llm.prompt_files import load_prompt
 from policycheck.retrieve.facets import Facts
 
 VERDICT_MAX_TOKENS = 4000
+REASONING_NOTE_WORDS = 60
+REASONING_SECTION = "## Reasoning steps"
 
 Verdict = Literal["covered", "not_covered", "partly_covered", "insufficient_information"]
 Effect = Literal["covers", "excludes", "limits", "conditional"]
+StepName = Literal["facts_check", "rule_per_facet", "exceptions_check", "limits_and_amounts", "conclusion"]
+REASONING_STEPS: tuple[str, ...] = ("facts_check", "rule_per_facet", "exceptions_check", "limits_and_amounts", "conclusion")
+
+
+class ReasoningStep(BaseModel):
+    """One structured reasoning step, written before the verdict field (P2). note is cut to 60 words."""
+
+    step: StepName
+    clause_ids: list[str]
+    note: str
+
+    @field_validator("note")
+    @classmethod
+    def _cap_words(cls, value: str) -> str:
+        words = value.split()
+        return value if len(words) <= REASONING_NOTE_WORDS else " ".join(words[:REASONING_NOTE_WORDS])
 
 
 class Finding(BaseModel):
@@ -39,9 +57,20 @@ class Params(BaseModel):
     notes: list[str]
 
 
-class VerdictOutput(BaseModel):
-    """LLM-2 output."""
+class VerdictOutputNoReasoning(BaseModel):
+    """LLM-2 output without the reasoning field (the ablation schema, answer.reasoning: false)."""
 
+    verdict: Verdict
+    summary: str
+    findings: list[Finding]
+    params: Params
+    missing_facts: list[str]
+
+
+class VerdictOutput(BaseModel):
+    """LLM-2 output. reasoning is the first field, so the model writes its steps before the verdict."""
+
+    reasoning: list[ReasoningStep] = Field(default_factory=list)
     verdict: Verdict
     summary: str
     findings: list[Finding]
@@ -55,7 +84,17 @@ class VerdictRun(BaseModel):
     output: VerdictOutput
     dropped_findings: list[Finding]
     context_clause_ids: list[str]
-    meta: CallMeta
+    meta: CallMeta | None = None
+
+
+def verdict_prompt(reasoning: bool) -> str:
+    """The verdict system prompt. With reasoning off the reasoning-steps section is removed, since the schema has no
+    reasoning field for it to fill."""
+    text = load_prompt("verdict")
+    if reasoning:
+        return text
+    head, _, _ = text.partition(REASONING_SECTION)
+    return head.rstrip()
 
 
 def clause_block(clause: ClauseRow, dependency_tags: bool = False) -> str:
@@ -99,17 +138,25 @@ def drop_unsupported_findings(
 
 
 def run_verdict(
-    scenario: str, facts: Facts | None, clauses: list[ClauseRow], dependency_tags: bool = False
+    scenario: str,
+    facts: Facts | None,
+    clauses: list[ClauseRow],
+    dependency_tags: bool = False,
+    reasoning: bool = True,
 ) -> VerdictRun:
-    """One structured verdict call over the given clauses (primary clauses first, then setup-d expansions)."""
+    """One structured verdict call over the given clauses (primary clauses first, then setup-d expansions).
+    reasoning=False uses the schema without the reasoning field and the prompt without the steps (ablation)."""
     user = build_verdict_user_prompt(scenario, facts, clauses, dependency_tags)
+    schema = VerdictOutput if reasoning else VerdictOutputNoReasoning
     raw, meta = call_structured(
         "verdict",
-        load_prompt("verdict"),
+        verdict_prompt(reasoning),
         user,
-        VerdictOutput,
+        schema,
         max_tokens=VERDICT_MAX_TOKENS,
     )
+    if not isinstance(raw, VerdictOutput):
+        raw = VerdictOutput(**raw.model_dump())
     context_ids = [c.clause_id for c in clauses]
     output, dropped = drop_unsupported_findings(raw, set(context_ids))
     return VerdictRun(

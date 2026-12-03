@@ -17,17 +17,18 @@ from typing import Literal
 import psycopg
 from pgvector.psycopg import register_vector
 
+from policycheck.answer.answer import answer_claim
 from policycheck.answer.context import context_rows, fetch_clauses
-from policycheck.answer.verdict import run_verdict
 from policycheck.config import Settings, load_settings
 from policycheck.eval.cases import Case, known_clause_ids, load_cases, validate_cases
 from policycheck.eval.metrics import compute_metrics
 from policycheck.eval.report import render_compare, render_summary
 from policycheck.eval.trace import CaseTrace, GoldLabel, LlmCall, RankEntry
+from policycheck.llm.provenance import build_provenance
 from policycheck.index.db import connect
 from policycheck.retrieve.pipeline import SETUPS, RetrievalResult, retrieve
 
-Setup = Literal["a0", "a", "b", "d"]
+Setup = Literal["a0", "a", "b", "c", "d"]
 TRACES_NAME = "traces.jsonl"
 SUMMARY_NAME = "summary.md"
 
@@ -76,9 +77,10 @@ def build_rank_log(
     context_ids: list[str],
     sparse_per_facet: dict[str, list[str]] | None = None,
     fused_per_facet: dict[str, list[str]] | None = None,
+    reranked_per_facet: dict[str, list[str]] | None = None,
 ) -> list[RankEntry]:
-    """For each gold clause: its 1-based rank in each facet list (dense; plus BM25 and fused for setup b), in the
-    merged list, and whether it is in context."""
+    """For each gold clause: its 1-based rank in each facet list (dense; plus BM25 and fused for setups b and c, and
+    reranked for setup c), in the merged list, and whether it is in context."""
     entries: list[RankEntry] = []
     for clause_id in gold_ids:
         merged_rank = merged_ids.index(clause_id) + 1 if clause_id in merged_ids else None
@@ -90,9 +92,17 @@ def build_rank_log(
                 in_final_context=clause_id in context_ids,
                 sparse_per_facet=_ranks_in(clause_id, sparse_per_facet or {}),
                 fused_per_facet=_ranks_in(clause_id, fused_per_facet or {}),
+                reranked_per_facet=_ranks_in(clause_id, reranked_per_facet or {}),
             )
         )
     return entries
+
+
+def fused_pool_ids(result: RetrievalResult) -> list[str]:
+    """Union over facets of the candidate pool before reranking (RRF-fused for b, c and d on b/c; dense otherwise).
+    This is the ceiling a reranker can reach: a gold clause outside it cannot be recovered by reordering."""
+    source = result.fused_per_facet or result.per_facet
+    return list(dict.fromkeys(cid for ids in source.values() for cid in ids))
 
 
 def _gold(case: Case) -> GoldLabel:
@@ -134,6 +144,10 @@ def _retrieval_fields(result: RetrievalResult, settings: Settings) -> dict:
         "context_clause_ids": context_ids,
         "timings_ms": dict(result.timings_ms),
         "llm_calls": [LlmCall(role="facets", meta=m) for m in result.llm_meta],
+        "fused_pool_clause_ids": fused_pool_ids(result),
+        "rerank_scores": dict(result.rerank_scores),
+        "rerank_cache_hits": result.rerank_cache_hits,
+        "rerank_cache_misses": result.rerank_cache_misses,
     }
 
 
@@ -147,7 +161,7 @@ def run_case(
     embed_model: object | None = None,
 ) -> CaseTrace:
     """Retrieve for one case, then (unless retrieval_only) run the verdict. Errors are recorded, not raised."""
-    base = _base_trace(case, run_id, setup)
+    base = {**_base_trace(case, run_id, setup), "provenance": build_provenance(settings)}
     try:
         result = retrieve(
             case.scenario, case.policy_id, setup, settings=settings, conn=conn, embed_model=embed_model
@@ -161,23 +175,42 @@ def run_case(
             primary_ids = fields["merged_clause_ids"][: settings.retrieval.final_k]
             rows = context_rows(conn, primary_ids, result.expansions)
             started = time.perf_counter()
-            run = run_verdict(case.scenario, result.facts, rows, dependency_tags=setup == "d")
+            answer = answer_claim(
+                case.scenario,
+                result.facts,
+                rows,
+                primary_ids,
+                result.rerank_scores or None,
+                result.expansions,
+                [f.facet_type for f in result.facets or []],
+                settings,
+                dependency_tags=setup == "d",
+            )
             fields["timings_ms"]["verdict"] = round((time.perf_counter() - started) * 1000, 1)
-            fields["llm_calls"].append(LlmCall(role="verdict", meta=run.meta))
+            if answer.meta is not None:
+                fields["llm_calls"].append(LlmCall(role="verdict", meta=answer.meta))
             verdict_fields = {
-                "system_verdict": run.output.verdict,
-                "system_summary": run.output.summary,
-                "findings": run.output.findings,
-                "dropped_findings": run.dropped_findings,
+                "system_verdict": answer.verdict,
+                "model_verdict": answer.model_verdict,
+                "system_summary": answer.summary,
+                "findings": answer.findings,
+                "dropped_findings": answer.dropped_findings,
+                "checked_findings": answer.checked,
+                "reasoning": answer.reasoning,
+                "reasoning_enabled": answer.reasoning_enabled,
+                "gates": answer.gates,
+                "cost": answer.cost,
+                "confidence": answer.confidence,
             }
-        fused_source = result.per_facet if result.sparse_per_facet else None
+        reranked_source = result.per_facet if result.rerank_scores else None
         rank_log = build_rank_log(
             case.gold_clause_ids,
             result.dense_per_facet or result.per_facet,
             fields["merged_clause_ids"],
             fields["context_clause_ids"],
             sparse_per_facet=result.sparse_per_facet,
-            fused_per_facet=fused_source,
+            fused_per_facet=result.fused_per_facet or None,
+            reranked_per_facet=reranked_source,
         )
         return CaseTrace(**base, status="ok", rank_log=rank_log, **fields, **verdict_fields)
     except Exception as exc:  # one bad case must not stop the run; the error is in the trace
@@ -243,7 +276,114 @@ def load_traces(run_dir: Path) -> list[CaseTrace]:
 
 
 def compare_runs(run_ids: list[str], settings: Settings, results_root: Path | None = None) -> str:
-    """Metrics for each run side by side (recomputed from the saved traces; nothing is re-run)."""
+    """Metrics for each run side by side (recomputed from the saved traces; nothing is re-run). The provenance of
+    each run (first trace) is shown, and a warning names every prompt whose version differs between runs."""
     root = results_root or settings.resolve_path(settings.paths.results)
-    metrics = [compute_metrics(load_traces(root / run_id), settings) for run_id in run_ids]
-    return render_compare(run_ids, metrics)
+    traces = {run_id: load_traces(root / run_id) for run_id in run_ids}
+    metrics = [compute_metrics(traces[run_id], settings) for run_id in run_ids]
+    provenances = [
+        next((t.provenance for t in traces[run_id] if t.provenance is not None), None) for run_id in run_ids
+    ]
+    return render_compare(run_ids, metrics, provenances)
+
+
+SWEEP_CSV_NAME = "k_sweep.csv"
+SWEEP_COLUMNS: tuple[str, ...] = (
+    "k",
+    "recall_at_k",
+    "n_with_gold",
+    "n_scored",
+    "verdict_accuracy",
+    "citation_precision",
+    "citation_recall",
+    "unsupported_part1",
+    "unsupported_part2",
+    "unsupported_combined",
+    "exception_recall",
+)
+
+
+@dataclass(frozen=True)
+class SweepRun:
+    """What the k-sweep wrote: its id, folder, one row per k (see metrics.sweep_row) and the traces per k."""
+
+    run_id: str
+    run_dir: Path
+    rows: list[dict]
+    traces_by_k: dict[int, list[CaseTrace]]
+
+
+def run_sweep(
+    setup: Setup,
+    split: str,
+    ks: list[int],
+    *,
+    retrieval_only: bool = False,
+    settings: Settings | None = None,
+    conn: psycopg.Connection | None = None,
+    embed_model: object | None = None,
+    results_root: Path | None = None,
+    cases_path: Path | None = None,
+    now: datetime | None = None,
+) -> SweepRun:
+    """Final-k sweep: for each k, recall@k of the merged list and (unless retrieval_only) the verdict metrics with
+    final_k = k. Setup d re-retrieves per k (its expansion starts from the final_k primary clauses); the other setups
+    rank the same merged list for every k, so the retrieval runs once and only the verdicts change. Writes
+    results/<run_id>/k_sweep.csv, traces_k<k>.jsonl and summary.md."""
+    from policycheck.eval.metrics import sweep_row  # local import keeps the metrics module free of runner state
+    from policycheck.eval.report import render_sweep
+
+    if setup not in SETUPS:
+        raise ValueError(f"unknown setup {setup!r}")
+    if not ks or any(k < 1 for k in ks):
+        raise ValueError("--k needs one or more positive integers")
+    cfg = settings or load_settings()
+    owned = conn is None
+    db = conn or connect(cfg.database_url)
+    try:
+        register_vector(db)
+        all_cases = validate_cases(
+            load_cases(cases_path or cfg.resolve_path(cfg.paths.cases)), known_clause_ids(db)
+        )
+        selected = select_cases(all_cases, split, False, None)
+        run_id = make_run_id(f"{setup}-sweep", split, git_short_sha(cfg.repo_root), now or datetime.now())
+        run_dir = (results_root or cfg.resolve_path(cfg.paths.results)) / run_id
+        run_dir.mkdir(parents=True, exist_ok=False)
+
+        def traces_for(k: int) -> list[CaseTrace]:
+            k_settings = cfg.model_copy(update={"retrieval": cfg.retrieval.model_copy(update={"final_k": k})})
+            return [
+                run_case(case, run_id, setup, k_settings, db, retrieval_only, embed_model) for case in selected
+            ]
+
+        shared: list[CaseTrace] | None = None
+        traces_by_k: dict[int, list[CaseTrace]] = {}
+        for k in ks:
+            if retrieval_only and setup != "d":
+                if shared is None:
+                    shared = traces_for(k)
+                traces_by_k[k] = shared
+            else:
+                traces_by_k[k] = traces_for(k)
+            (run_dir / f"traces_k{k}.jsonl").write_text(
+                "".join(t.model_dump_json() + "\n" for t in traces_by_k[k]), encoding="utf-8"
+            )
+
+        rows = [sweep_row(k, traces_by_k[k], cfg) for k in ks]
+        _write_sweep_csv(run_dir / SWEEP_CSV_NAME, rows)
+        (run_dir / SUMMARY_NAME).write_text(
+            render_sweep(run_id, setup, split, rows, retrieval_only), encoding="utf-8"
+        )
+        return SweepRun(run_id=run_id, run_dir=run_dir, rows=rows, traces_by_k=traces_by_k)
+    finally:
+        if owned:
+            db.close()
+
+
+def _write_sweep_csv(path: Path, rows: list[dict]) -> None:
+    lines = [",".join(SWEEP_COLUMNS)]
+    for row in rows:
+        cells = ["" if row.get(col) is None else f"{row[col]:.6f}" if isinstance(row.get(col), float) else str(row[col])
+                 for col in SWEEP_COLUMNS]
+        lines.append(",".join(cells))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")

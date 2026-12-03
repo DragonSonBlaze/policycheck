@@ -122,6 +122,9 @@ def test_setup_d_runs_expansion_tags_the_prompt_and_scores_dependencies(
     monkeypatch.setattr(facets_mod, "call_structured", fake_facets)
     monkeypatch.setattr(verdict_mod, "call_structured", fake_verdict)
     monkeypatch.setattr(pipeline_mod, "load_graph", fake_graph)
+    # Setup d runs on base c (expansion.base_setup), so it would load the cross-encoder. P2: a fake reranker that ties
+    # every score (the order is unchanged); the real model is covered by the one `model` test.
+    monkeypatch.setattr(pipeline_mod, "rerank", lambda query, ids, texts, **kwargs: [(cid, 0.5) for cid in ids])
 
     run = runner_mod.run_eval(
         "d", "dev", settings=settings, conn=db, results_root=tmp_path / "results", cases_path=cases, now=NOW,

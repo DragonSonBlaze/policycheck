@@ -57,6 +57,16 @@ class ChunkConfig(BaseModel):
     max_tokens: int
 
 
+class RerankConfig(BaseModel):
+    """P1 cross-encoder reranker (setup c): model, how many fused clauses per facet go in (pool_k), the pair length
+    cut (max_length tokens) and the scoring batch size."""
+
+    model: str = "BAAI/bge-reranker-base"
+    pool_k: int = 30
+    max_length: int = 512
+    batch_size: int = 16
+
+
 class PriceConfig(BaseModel):
     """Dollar price per million tokens for one model."""
 
@@ -89,6 +99,9 @@ class ExpansionConfig(BaseModel):
     must_include_max: int = 3
     weak_types: list[str] = Field(default_factory=lambda: ["REFERS_TO", "LIMITED_BY_TABLE", "USES_DEFINITION"])
     weak_min_rel: float = 0.2
+    # P2 (Part 0): in-edges of type PART_OF into a primary (its list items, e.g. "Joint replacement surgeries" into
+    # the specified-disease waiting period). At most this many per primary, ranked by relevance.
+    part_of_in_cap: int = 2
     second_hop_types: list[str] = Field(default_factory=lambda: ["OVERRIDES", "EXCEPTION_OF"])
     # Per-type caps inside the budget. 0 switches the type off. Types not listed (OVERRIDES, EXCEPTION_OF,
     # SUBJECT_TO) are uncapped within max_clauses and max_tokens.
@@ -100,11 +113,12 @@ class ExpansionConfig(BaseModel):
             "LIMITED_BY_TABLE": 3,
             "REFERS_TO": 3,
             "SUMMARISED_BY": 0,
-            "PART_OF": 1,
+            "PART_OF": 2,
         }
     )
-    # The retrieval setup that expansion (setup d) starts from: "a" (dense only) or "b" (dense + BM25, RRF).
-    base_setup: Literal["a", "b"] = "a"
+    # The retrieval setup that expansion (setup d) starts from: "a" (dense only), "b" (dense + BM25, RRF) or
+    # "c" (b + cross-encoder rerank; expansion rel is then the reranker score).
+    base_setup: Literal["a", "b", "c"] = "c"
     use_in_edges: bool = True
     types_enabled: list[str] = Field(default_factory=lambda: list(EXPANSION_EDGE_TYPES))
     weights: dict[str, float] = Field(
@@ -130,6 +144,14 @@ class ExpansionConfig(BaseModel):
         if unknown:
             raise ValueError(f"unknown edge type(s) in expansion config: {unknown}")
         return value
+
+
+class AnswerConfig(BaseModel):
+    """P2 answer trust. reasoning: false drops the structured reasoning field (ablation). tau: gate1, the minimum
+    reranker score of the best primary clause before the verdict call is skipped (setup c and d on base c only)."""
+
+    reasoning: bool = True
+    tau: float = 0.30
 
 
 class SparseConfig(BaseModel):
@@ -166,8 +188,10 @@ class Settings(BaseModel):
     paths: PathsConfig
     prices_per_mtok: dict[str, PriceConfig] = Field(default_factory=dict)
     expansion: ExpansionConfig = Field(default_factory=ExpansionConfig)
+    answer: AnswerConfig = Field(default_factory=AnswerConfig)
     sparse: SparseConfig = Field(default_factory=SparseConfig)
     fusion: FusionConfig = Field(default_factory=FusionConfig)
+    rerank: RerankConfig = Field(default_factory=RerankConfig)
     database_url: str = DEFAULT_DATABASE_URL
     anthropic_api_key: str | None = Field(default=None, repr=False)
     no_cache: bool = False

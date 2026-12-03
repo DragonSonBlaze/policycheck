@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from policycheck.config import Settings
 from policycheck.eval.metrics import KS, LATENCY_STAGES, VERDICTS, Metrics
 from policycheck.eval.trace import CaseTrace
+from policycheck.llm.provenance import Provenance
 
 WORST_CASES = 5
 WORST_CUTOFF = 30
@@ -32,6 +33,7 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
     ]
     for k in KS:
         rows.append((f"recall@{k}", pct(metrics.recall[f"recall@{k}"])))
+    rows.append(("recall@30, fused pool (reranker ceiling)", pct(metrics.recall_fused_pool)))
     rows.append(("hit@5", pct(metrics.hit_at_5)))
     rows.append(("verdict accuracy", pct(metrics.verdict_accuracy)))
     rows.append(("citation precision", pct(metrics.citation_precision)))
@@ -39,6 +41,14 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
     rows.append(("unsupported answer, part 1 (gold insufficient, system answered)", pct(metrics.unsupported_part1)))
     rows.append(("unsupported answer, part 2 (answered, no gold or acceptable finding)", pct(metrics.unsupported_part2)))
     rows.append(("unsupported answer, combined", pct(metrics.unsupported_combined)))
+    rows.append(("quote verified rate (verified / checked quotes)", pct(metrics.quote_verified_rate)))
+    rows.append((f"quotes checked (n)", str(metrics.n_quotes)))
+    rows.append(("abstention rate (insufficient_information given)", pct(metrics.abstention_rate)))
+    rows.append((
+        f"false abstention rate (gold not insufficient, n={metrics.n_false_abstention_denominator})",
+        pct(metrics.false_abstention_rate),
+    ))
+    rows.append((f"payable match, within 1% (n={metrics.n_payable_cases})", pct(metrics.payable_match)))
     for stage in LATENCY_STAGES:
         info = metrics.latency_ms.get(stage)
         if info is None or not info.get("n"):
@@ -53,6 +63,8 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
         )
         taxonomy = ", ".join(f"{name} {count}" for name, count in metrics.failure_taxonomy.items())
         rows.append(("failure taxonomy (wrong verdicts)", taxonomy or "none"))
+    if metrics.rerank_cache["hits"] or metrics.rerank_cache["misses"]:
+        rows.append(("rerank cache hits / misses", f"{metrics.rerank_cache['hits']} / {metrics.rerank_cache['misses']}"))
     rows.append(("LLM input tokens", f"{int(metrics.usage['input_tokens'])}"))
     rows.append(("LLM output tokens", f"{int(metrics.usage['output_tokens'])}"))
     rows.append(("LLM cache-read tokens", f"{int(metrics.usage['cache_read_tokens'])}"))
@@ -64,6 +76,30 @@ def metric_table(metrics: Metrics) -> str:
     lines = ["| metric | value |", "|---|---|"]
     lines += [f"| {label} | {value} |" for label, value in metric_rows(metrics)]
     return "\n".join(lines)
+
+
+def calibration_table(metrics: Metrics) -> str:
+    """Accuracy (exact verdict match) per confidence level. A calibrated system is more accurate at High than at Low."""
+    if not metrics.calibration:
+        return "_No confidence levels in this run (retrieval-only runs have no verdict)._"
+    lines = ["| confidence | n | correct | accuracy |", "|---|---|---|---|"]
+    for level, row in metrics.calibration.items():
+        lines.append(f"| {level} | {row['n']} | {row['correct']} | {pct(row['accuracy'])} |")
+    return "\n".join(lines)
+
+
+def provenance_lines(provenance: Provenance | None) -> list[str]:
+    """The provenance block: prompt versions, model ids, config hash, reasoning flag."""
+    if provenance is None:
+        return ["- provenance: not recorded"]
+    prompts = ", ".join(f"{name} {version}" for name, version in provenance.prompt_versions.items())
+    models = ", ".join(f"{role} {model}" for role, model in provenance.model_ids.items())
+    return [
+        f"- prompt versions: {prompts or 'none'}",
+        f"- models: {models or 'none'}",
+        f"- config hash (sha256 of config.yaml): {provenance.config_hash[:16] or 'none'}",
+        f"- structured reasoning: {'on' if provenance.reasoning else 'off' if provenance.reasoning is not None else 'n/a'}",
+    ]
 
 
 def via_table(metrics: Metrics) -> str:
@@ -114,22 +150,83 @@ def worst_cases(traces: Sequence[CaseTrace], limit: int = WORST_CASES) -> list[C
     return candidates[:limit]
 
 
+def _facet_ranks(ranks: dict[str, int | None]) -> str:
+    return "; ".join(f"{query[:60]}: {'-' if rank is None else rank}" for query, rank in ranks.items())
+
+
 def rank_log_section(trace: CaseTrace) -> str:
+    """The rank log of one case. Setups c and d (base c) add a column with the rank after reranking, per facet."""
+    reranked = any(entry.reranked_per_facet for entry in trace.rank_log)
     lines = [
         f"#### {trace.case_id} ({trace.policy_id}, {trace.category})",
         "",
         f"Scenario: {trace.scenario}",
         "",
-        "| gold clause | per-facet ranks | merged rank | in final context |",
-        "|---|---|---|---|",
     ]
+    if reranked:
+        lines += ["| gold clause | per-facet ranks | reranked per-facet ranks | merged rank | in final context |", "|---|---|---|---|---|"]
+    else:
+        lines += ["| gold clause | per-facet ranks | merged rank | in final context |", "|---|---|---|---|"]
     for entry in trace.rank_log:
-        per = "; ".join(
-            f"{query[:60]}: {'-' if rank is None else rank}" for query, rank in entry.per_facet.items()
-        )
         merged = "-" if entry.merged_rank is None else str(entry.merged_rank)
-        lines.append(f"| {entry.clause_id} | {per} | {merged} | {'yes' if entry.in_final_context else 'no'} |")
+        context = "yes" if entry.in_final_context else "no"
+        if reranked:
+            lines.append(
+                f"| {entry.clause_id} | {_facet_ranks(entry.per_facet)} | {_facet_ranks(entry.reranked_per_facet)} "
+                f"| {merged} | {context} |"
+            )
+        else:
+            lines.append(f"| {entry.clause_id} | {_facet_ranks(entry.per_facet)} | {merged} | {context} |")
     return "\n".join(lines)
+
+
+SWEEP_TABLE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("k", "k", False),
+    ("recall@k", "recall_at_k", True),
+    ("verdict accuracy", "verdict_accuracy", True),
+    ("citation precision", "citation_precision", True),
+    ("unsupported, combined", "unsupported_combined", True),
+    ("exception recall", "exception_recall", True),
+    ("cases with a verdict", "n_scored", False),
+)
+
+
+def sweep_table(rows: Sequence[dict]) -> str:
+    """Markdown table of the k-sweep: one row per k."""
+    header = "| " + " | ".join(label for label, _, _ in SWEEP_TABLE_COLUMNS) + " |"
+    lines = [header, "|" + "---|" * len(SWEEP_TABLE_COLUMNS)]
+    for row in rows:
+        cells = []
+        for _label, key, is_pct in SWEEP_TABLE_COLUMNS:
+            value = row.get(key)
+            if is_pct:
+                cells.append(pct(value))
+            else:
+                cells.append(str(value))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def render_sweep(run_id: str, setup: str, split: str, rows: Sequence[dict], retrieval_only: bool) -> str:
+    """summary.md of a k-sweep run: the table over k, with the note on what each column means."""
+    note = (
+        "Retrieval only: no verdict call. Only recall@k is measured."
+        if retrieval_only
+        else "Verdict metrics use final_k = k (the number of primary clauses in the verdict context)."
+    )
+    parts = [
+        f"# k-sweep run {run_id}",
+        "",
+        f"- setup: {setup}; split: {split}; retrieval only: {'yes' if retrieval_only else 'no'}",
+        f"- ks: {', '.join(str(r['k']) for r in rows)}",
+        f"- {note}",
+        "",
+        "## k-sweep",
+        "",
+        sweep_table(rows),
+        "",
+    ]
+    return "\n".join(parts)
 
 
 def render_summary(
@@ -151,10 +248,15 @@ def render_summary(
         f"- models: facets {settings.models.facets}, verdict {settings.models.verdict}",
         f"- retrieval: pool_k {settings.retrieval.pool_k}, final_k {settings.retrieval.final_k}, "
         f"max_facets {settings.retrieval.max_facets}",
+        *provenance_lines(first.provenance if first else None),
         "",
         "## Metrics",
         "",
         metric_table(metrics),
+        "",
+        "## Calibration (accuracy per confidence level)",
+        "",
+        calibration_table(metrics),
         "",
         "## Per category",
         "",
@@ -178,12 +280,31 @@ def render_summary(
     return "\n".join(parts).rstrip() + "\n"
 
 
-def render_compare(run_ids: Sequence[str], metrics_by_run: Sequence[Metrics]) -> str:
-    """Metrics side by side, one column per run."""
+def render_compare(
+    run_ids: Sequence[str],
+    metrics_by_run: Sequence[Metrics],
+    provenances: Sequence[Provenance | None] | None = None,
+) -> str:
+    """Metrics side by side, one column per run. With provenances: the prompt versions, model ids and config hash of
+    each run, and a warning for every prompt whose version differs between the runs (their numbers are not comparable)."""
     header = "| metric | " + " | ".join(run_ids) + " |"
     lines = [header, "|---" * (len(run_ids) + 1) + "|"]
     per_run = [dict(metric_rows(m)) for m in metrics_by_run]
     labels = [label for label, _ in metric_rows(metrics_by_run[0])] if metrics_by_run else []
     for label in labels:
         lines.append(f"| {label} | " + " | ".join(row.get(label, "n/a") for row in per_run) + " |")
+    if provenances is None:
+        return "\n".join(lines)
+    lines += ["", "| provenance | " + " | ".join(run_ids) + " |", "|---" * (len(run_ids) + 1) + "|"]
+    lines.append("| prompt versions | " + " | ".join(
+        ", ".join(f"{k} {v}" for k, v in (p.prompt_versions if p else {}).items()) or "n/a" for p in provenances) + " |")
+    lines.append("| config hash | " + " | ".join(
+        (p.config_hash[:16] if p and p.config_hash else "n/a") for p in provenances) + " |")
+    lines.append("| models | " + " | ".join(
+        ", ".join(f"{k} {v}" for k, v in (p.model_ids if p else {}).items()) or "n/a" for p in provenances) + " |")
+    known = [p for p in provenances if p is not None]
+    for first, other in zip(known, known[1:]):
+        for diff in first.differences(other):
+            lines.append("")
+            lines.append(f"WARNING: runs differ in {diff}; their numbers are not directly comparable.")
     return "\n".join(lines)

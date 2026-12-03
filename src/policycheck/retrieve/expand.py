@@ -27,6 +27,10 @@ from policycheck.index.graph import Graph
 from policycheck.ingest.link import CUE_PATTERNS
 
 OVERRIDE_TYPES: tuple[str, ...] = ("OVERRIDES", "EXCEPTION_OF")
+PART_OF = "PART_OF"
+# P2 (Part 0): PART_OF in-edges into a primary are its list items (a governing rule's list, e.g. the joint replacement
+# surgeries under the specified-disease waiting period). They are capped per primary (part_of_in_cap), by relevance.
+PART_OF_IN_TYPES: tuple[str, ...] = (*OVERRIDE_TYPES, PART_OF)
 DEFINITION = "definition"
 USES_DEFINITION = "USES_DEFINITION"
 SHARED_DEFINITION_BONUS = 1.3
@@ -119,7 +123,7 @@ def collect_candidates(
             reached[edge.dst].add(pid)
             _offer(cands, primary, cfg, _Cand(edge.dst, edge.type, pid, "out", edge.evidence, 0.0, 1, [pid, edge.dst]))
         if cfg.use_in_edges:
-            for edge in graph.in_edges(pid, types=[t for t in OVERRIDE_TYPES if t in enabled]):
+            for edge in graph.in_edges(pid, types=[t for t in PART_OF_IN_TYPES if t in enabled]):
                 reached[edge.src].add(pid)
                 _offer(cands, primary, cfg, _Cand(edge.src, edge.type, pid, "in", edge.evidence, 0.0, 1, [pid, edge.src]))
     second = [t for t in cfg.second_hop_types if t in enabled and t in OVERRIDE_TYPES]
@@ -169,6 +173,24 @@ def normalised_relevance(
     return best
 
 
+def is_part_of_in(cand: _Cand) -> bool:
+    """A list item (PART_OF in-edge into a primary). Its relevance is scored on its own name (see pipeline)."""
+    return cand.via_type == PART_OF and cand.direction == "in"
+
+
+def _part_of_in_keep(cands: Mapping[str, _Cand], rel: Mapping[str, float], cap: int) -> set[str]:
+    """The PART_OF in-candidates kept: per anchor primary, the `cap` most relevant (ties by clause_id)."""
+    by_anchor: dict[str, list[str]] = defaultdict(list)
+    for cid, cand in cands.items():
+        if is_part_of_in(cand):
+            by_anchor[cand.anchor].append(cid)
+    kept: set[str] = set()
+    for ids in by_anchor.values():
+        ranked = sorted(ids, key=lambda cid: (-rel.get(cid, 0.0), cid))
+        kept.update(ranked[: max(cap, 0)])
+    return kept
+
+
 def expand(
     primary_ids: Sequence[str],
     graph: Graph,
@@ -184,12 +206,15 @@ def expand(
     types_of = clause_types or {}
     cands = collect_candidates(primary, graph, cfg, types_of)
     rel = normalised_relevance(list(cands), query_texts, relevance)
+    part_of_kept = _part_of_in_keep(cands, rel, cfg.part_of_in_cap)
 
     hub_cutoff = _hub_cutoff(graph)
     scored: list[tuple[float, _Cand, float]] = []
     for cand in cands.values():
         r = rel[cand.clause_id]
         if cand.via_type in cfg.weak_types and r < cfg.weak_min_rel:
+            continue
+        if is_part_of_in(cand) and cand.clause_id not in part_of_kept:
             continue
         is_shared_definition = types_of.get(cand.clause_id) == DEFINITION and len(cand.reached_from) >= SHARED_MIN_PRIMARIES
         # Background terms ("Sum Insured", "Insured Person") are used everywhere: damping alone

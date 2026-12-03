@@ -76,6 +76,11 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     monkeypatch.setattr(pipeline_mod, "_token_fn", lambda db, cfg, model: (lambda cid: 50))
     monkeypatch.setattr(pipeline_mod, "_clause_types", lambda db, policy_id: {})
     monkeypatch.setattr(pipeline_mod, "fetch_clauses", lambda db, ids: {})
+    # expansion.base_setup defaults to c (P1), so the d tests also need a reranker: a fake that ties every score, so
+    # the reranked order equals the input order and the merge is unchanged.
+    monkeypatch.setattr(pipeline_mod, "sparse_search", lambda query, policy_id, k, conn=None, settings=None: [])
+    monkeypatch.setattr(pipeline_mod, "rerank_texts", lambda db, ids: {})
+    monkeypatch.setattr(pipeline_mod, "rerank", lambda query, ids, texts, **kwargs: [(cid, 0.5) for cid in ids])
     return calls
 
 
@@ -199,7 +204,12 @@ def test_d_on_base_b_fuses_before_expanding(fakes: dict[str, list], sparse_calls
     assert fakes["graph"] == ["pol"]
 
 
-def test_d_on_default_base_a_does_not_use_bm25(fakes: dict[str, list], sparse_calls: list[str]) -> None:
-    assert load_settings().expansion.base_setup == "a"
-    result = pipeline_mod.retrieve("claim", "pol", "d", settings=load_settings())
+def test_d_on_base_a_does_not_use_bm25(fakes: dict[str, list], sparse_calls: list[str]) -> None:
+    settings = load_settings()
+    base_a = settings.model_copy(update={"expansion": settings.expansion.model_copy(update={"base_setup": "a"})})
+    result = pipeline_mod.retrieve("claim", "pol", "d", settings=base_a)
     assert sparse_calls == [] and result.sparse_per_facet == {}
+
+
+def test_expansion_base_setup_defaults_to_c() -> None:
+    assert load_settings().expansion.base_setup == "c"

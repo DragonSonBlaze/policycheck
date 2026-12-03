@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import psycopg
 import pytest
 from pgvector.psycopg import register_vector
@@ -59,8 +60,20 @@ def test_bm25_puts_waiting_period_clauses_first_not_grace_period(db: psycopg.Con
     assert f"{POLICY}:wording:A.17" not in top5  # Grace Period
 
 
+class _FakeEncoder:
+    """Deterministic stand-in for the bge model: a fixed unit vector per input text (no model download)."""
+
+    def encode(self, texts, **_kwargs):  # noqa: ANN001, ANN201
+        rows = []
+        for text in texts:
+            rng = np.random.default_rng(sum(map(ord, text)))
+            vec = rng.standard_normal(768).astype(np.float32)
+            rows.append(vec / np.linalg.norm(vec))
+        return np.vstack(rows)
+
+
 def test_dense_list_has_at_most_fifteen_clauses_of_the_policy(db: psycopg.Connection) -> None:
-    hits = dense_candidates(db, PHRASE, POLICY, load_settings())
+    hits = dense_candidates(db, PHRASE, POLICY, load_settings(), embed_model=_FakeEncoder())
     assert 0 < len(hits) <= 15
     assert all(c.clause_id.startswith(f"{POLICY}:") for c in hits)
 

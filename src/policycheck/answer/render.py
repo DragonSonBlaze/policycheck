@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from policycheck.answer.context import ClauseRow
-from policycheck.answer.verdict import VerdictRun
 from policycheck.retrieve.expand import Expansion, InlineNote
 from policycheck.retrieve.pipeline import RetrievalResult
 
@@ -35,11 +34,15 @@ def render_retrieval(result: RetrievalResult, clauses: dict[str, ClauseRow]) -> 
     if result.facets:
         lines.append("Facets:")
         lines.extend(f"  [{f.facet_type}] {f.query}" for f in result.facets)
+    if result.rerank_scores:
+        lines.append(f"Rerank cache: {result.rerank_cache_hits} hit(s), {result.rerank_cache_misses} miss(es)")
     lines.append(f"Top {TOP_SHOWN} clauses (merged):")
     for item in result.ranked[:TOP_SHOWN]:
         clause = clauses.get(item.clause_id)
         heading = clause.heading if clause is not None else "(not in clause table)"
-        lines.append(f"  {item.rank:>2}. {item.clause_id} | {_pages(clause)} | {heading}")
+        score = result.rerank_scores.get(item.clause_id)
+        rerank = "" if score is None else f" | rerank {score:.3f}"
+        lines.append(f"  {item.rank:>2}. {item.clause_id} | {_pages(clause)} | {heading}{rerank}")
     return "\n".join(lines)
 
 
@@ -65,45 +68,119 @@ def render_expansions(
     return "\n".join(lines)
 
 
-def render_verdict(
-    run: VerdictRun,
+def _mark(checked_status: str, score: float) -> str:
+    """Verification mark shown after each finding: the band and the score (plain text, no symbols)."""
+    return f"[{checked_status} {score:.0f}]"
+
+
+def _gate_line(gate) -> str:  # noqa: ANN001 - policycheck.answer.abstain.GateResult
+    state = "not evaluated" if not gate.evaluated else ("FIRED" if gate.fired else "passed")
+    return f"  {gate.name}: {state} - {gate.reason}"
+
+
+def render_answer(
+    result: RetrievalResult,
+    answer,  # policycheck.answer.answer.AnswerResult
     clauses: dict[str, ClauseRow],
-    timings: dict[str, float],
+    provenance,  # policycheck.llm.provenance.Provenance | None
 ) -> str:
-    """Verdict, summary, findings with pages, params, missing facts, drop count and timings."""
-    out = run.output
-    lines = [f"Verdict: {out.verdict}", "", f"Summary: {out.summary}", "", "Findings:"]
-    if not out.findings:
+    """`ask` output (P2), in this order: facts, clauses (+ expansions), reasoning steps, verdict + confidence (with the
+    gates), findings with verification marks, cost math steps, missing facts, timings and prompt versions."""
+    lines: list[str] = [f"Setup {result.setup}", "Facts:"]
+    lines.append(result.facts.model_dump_json(indent=2) if result.facts is not None else "  none (setup a0)")
+    lines.append("Clauses (merged, top 10):")
+    for item in result.ranked[:TOP_SHOWN]:
+        clause = clauses.get(item.clause_id)
+        heading = clause.heading if clause is not None else "(not in clause table)"
+        score = result.rerank_scores.get(item.clause_id)
+        rerank = "" if score is None else f" | rerank {score:.3f}"
+        lines.append(f"  {item.rank:>2}. {item.clause_id} | {_pages(clause)} | {heading}{rerank}")
+    if result.setup == "d":
+        lines.append(render_expansions(result.expansions, clauses, result.inline_notes))
+    lines.append("")
+
+    lines.append("Reasoning steps:")
+    if not answer.reasoning_enabled:
+        lines.append("  off (answer.reasoning is false)")
+    elif answer.model_verdict is None:
+        lines.append("  not run (the verdict call was skipped by gate 1)")
+    elif not answer.reasoning:
+        lines.append("  none returned")
+    for index, step in enumerate(answer.reasoning, start=1):
+        ids = ", ".join(step.clause_ids) or "no clause"
+        lines.append(f"  {index}. {step.step} [{ids}]: {step.note}")
+    lines.append("")
+
+    shown_verdict = answer.verdict
+    if answer.model_verdict is not None and answer.model_verdict != answer.verdict:
+        shown_verdict = f"{answer.verdict} (model said {answer.model_verdict}; a gate abstained)"
+    lines.append(f"Verdict: {shown_verdict}")
+    lines.append(f"Confidence: {answer.confidence.level} (main reason: {answer.confidence.reason})")
+    lines.append(f"Summary: {answer.summary}")
+    lines.append("Gates:")
+    lines.extend(_gate_line(gate) for gate in answer.gates)
+    lines.append("")
+
+    lines.append("Findings:")
+    if not answer.checked:
         lines.append("  none")
-    for f in out.findings:
+    for checked in answer.checked:
+        f = checked.finding
         clause = clauses.get(f.clause_id)
-        lines.append(f"  - [{f.facet_type}] {f.clause_id} ({_pages(clause)}) effect={f.effect}")
+        mark = _mark(checked.status, checked.score)
+        tail = "" if checked.supporting else "  (not supporting: dropped from the answer)"
+        lines.append(f"  - [{f.facet_type}] {f.clause_id} ({_pages(clause)}) effect={f.effect} {mark}{tail}")
         lines.append(f'      quote: "{f.quote}"')
         lines.append(f"      why: {f.explanation}")
+    if answer.dropped_findings:
+        lines.append(f"  {len(answer.dropped_findings)} finding(s) cited a clause outside the context and were dropped")
     lines.append("")
-    lines.append("Params:")
-    p = out.params
-    param_values = [
-        ("room_rent_cap_pct_of_si", p.room_rent_cap_pct_of_si),
-        ("room_rent_cap_inr_per_day", p.room_rent_cap_inr_per_day),
-        ("copay_pct", p.copay_pct),
-        ("applicable_waiting_months", p.applicable_waiting_months),
-        ("sublimit_inr", p.sublimit_inr),
-    ]
-    shown = [f"{name}={value}" for name, value in param_values if value is not None]
-    lines.append("  " + (", ".join(shown) if shown else "none"))
-    lines.extend(f"  note: {n}" for n in p.notes)
+
+    lines.append("Cost math:")
+    cost = answer.cost
+    if cost is None:
+        lines.append("  not computed (no verdict or no params)")
+    else:
+        for step in cost.steps:
+            lines.append(f"  {step.name}: {step.formula} = {step.value}")
+        if cost.reason:
+            lines.append(f"  reason: {cost.reason}")
+        lines.append(f"  payable_inr: {cost.payable_inr if cost.payable_inr is not None else 'None'}")
+        if cost.deduction_inr is not None:
+            lines.append(f"  deduction_inr (room rent): {cost.deduction_inr}")
+        for item in cost.assumptions:
+            lines.append(f"  assumption: {item}")
+        for item in cost.missing:
+            lines.append(f"  missing input: {item}")
+    p = answer.params
+    if p is not None:
+        values = [
+            (name, getattr(p, name))
+            for name in ("room_rent_cap_pct_of_si", "room_rent_cap_inr_per_day", "copay_pct",
+                         "applicable_waiting_months", "sublimit_inr")
+        ]
+        shown = [f"{name}={value}" for name, value in values if value is not None]
+        lines.append("  limits as written: " + (", ".join(shown) if shown else "none"))
+        lines.extend(f"  note: {n}" for n in p.notes)
     lines.append("")
+
     lines.append("Missing facts:")
-    if out.missing_facts:
-        lines.extend(f"  - {m}" for m in out.missing_facts)
+    if answer.missing_facts:
+        lines.extend(f"  - {m}" for m in answer.missing_facts)
     else:
         lines.append("  none")
     lines.append("")
-    lines.append(f"Findings dropped (clause_id not in context): {len(run.dropped_findings)}")
-    lines.append(f"Timings (ms): {_timings(timings)}, verdict llm {run.meta.latency_ms:.1f}")
-    lines.append(
-        f"Tokens: input {run.meta.input_tokens}, output {run.meta.output_tokens}, "
-        f"cache read {run.meta.cache_read_tokens}"
-    )
+
+    lines.append(f"Timings (ms): {_timings(result.timings_ms)}")
+    if answer.meta is not None:
+        m = answer.meta
+        lines.append(
+            f"Verdict call: {m.model}, {m.latency_ms:.1f} ms, input {m.input_tokens}, output {m.output_tokens}, "
+            f"cache read {m.cache_read_tokens}"
+        )
+    if provenance is not None:
+        versions = ", ".join(f"{name} {version}" for name, version in provenance.prompt_versions.items())
+        models = ", ".join(f"{role} {model}" for role, model in provenance.model_ids.items())
+        lines.append(f"Prompt versions: {versions}")
+        lines.append(f"Models: {models}; config hash {provenance.config_hash[:12]}")
     return "\n".join(lines)
