@@ -47,6 +47,9 @@ class Case(BaseModel):
     gold_verdict: GoldVerdict | None = None
     gold_clause_ids: list[str] = Field(default_factory=list)
     acceptable_clause_ids: list[str] = Field(default_factory=list)
+    gold_dependency_ids: list[str] = Field(default_factory=list)
+    decided_by_exception: bool = False
+    failure_hint: str = ""
     gold_payable_inr: int | None = None
     needs_xref: bool = False
     source: str = "manual"
@@ -62,12 +65,23 @@ class Case(BaseModel):
         return value
 
     @model_validator(mode="after")
+    def _dependencies_are_not_primary(self) -> Case:
+        overlap = sorted(set(self.gold_dependency_ids) & set(self.gold_clause_ids))
+        if overlap:
+            raise ValueError(f"gold_dependency_ids must not repeat gold_clause_ids: {overlap}")
+        if len(set(self.gold_dependency_ids)) != len(self.gold_dependency_ids):
+            raise ValueError("gold_dependency_ids must not contain duplicates")
+        return self
+
+    @model_validator(mode="after")
     def _draft_or_labelled(self) -> Case:
         if self.draft:
             gold_filled = bool(
                 self.gold_verdict
                 or self.gold_clause_ids
                 or self.acceptable_clause_ids
+                or self.gold_dependency_ids
+                or self.decided_by_exception
                 or self.gold_payable_inr is not None
             )
             if gold_filled:
@@ -80,8 +94,8 @@ class Case(BaseModel):
         return self
 
     def clause_ids(self) -> list[str]:
-        """Every clause id the case names (gold and acceptable), in order, without repeats."""
-        return list(dict.fromkeys([*self.gold_clause_ids, *self.acceptable_clause_ids]))
+        """Every clause id the case names (gold, acceptable and dependencies), in order, without repeats."""
+        return list(dict.fromkeys([*self.gold_clause_ids, *self.acceptable_clause_ids, *self.gold_dependency_ids]))
 
 
 def load_cases(path: Path) -> list[Case]:

@@ -681,3 +681,306 @@ SKIPPED/DEVIATIONS:
 - Setup a was not run live (no API key); its path is covered by mocked tests.
 
 QUESTIONS: none
+
+## STEP E1: clause dependency graph (deterministic build)
+
+STEP: E1
+DONE:
+- `src/policycheck/ingest/link.py`: `Edge` model, `classify_cue`, `split_sentences`, rule pass (cue + explicit clause ref -> typed edge; plain ref -> REFERS_TO; cue without one -> unresolved cue), structure pass (HAS_NOTE, LIMITED_BY_TABLE, SUMMARISED_BY), term pass (USES_DEFINITION, in-degree), `build_graph`, `render_edge_report`. Reuses `normalize_key`, `clause_keys`, `write_clauses` and the refs already in `clause.refs_raw` from `ingest/refs.py`; nothing re-resolved.
+- `policycheck ingest link` in `src/policycheck/cli.py`. Outputs: `data/processed/edges.jsonl` (3888), `unresolved_cues.jsonl` (423), `clause_indegree.json`, `edge_report.md`, and `clauses.jsonl` with `has_inline_exception` only.
+- `src/policycheck/ingest/segment.py`: `Clause.has_inline_exception: bool = False`.
+- `src/policycheck/index/schema.sql`, `db.py`, `load.py`: `clause_edge` table (type and method checks, src<>dst, indexes on src and dst), `clause.has_inline_exception` column, edges loaded by `index --rebuild`.
+- `src/policycheck/index/graph.py`: `Graph`, `load_graph(conn, policy_id)`, `out_edges`, `in_edges`, `indegree`.
+- `src/policycheck/eval/cases.py`: `gold_dependency_ids`, `decided_by_exception`, `failure_hint`; validator checks dependency ids exist, belong to the policy, do not repeat gold clauses, and are not duplicated; drafts keep them empty.
+- Tests: `tests/test_link.py` (new, 1 db test), `tests/test_eval_cases.py` (dependency cases).
+
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 251 passed, 3 deselected (live). PASS
+- clauses.jsonl: 3041 before and after; every field except has_inline_exception identical. PASS
+- Edge check on edges.jsonl: 0 missing endpoints, 0 cross-policy, 0 self, 0 duplicate (src,dst,type), 8 types present. PASS
+- HDFC B.2.3 -> C.2 OVERRIDES present in edges.jsonl and in clause_edge. PASS
+- `index --rebuild`: clause_edge 3888 = edges.jsonl; clause 3041; chunk 3152; term_index 420; unresolved_ref 24; exit 0. PASS
+
+NUMBERS:
+- Edges by type: USES_DEFINITION 2294, HAS_NOTE 1195, SUMMARISED_BY 193, LIMITED_BY_TABLE 93, REFERS_TO 81, SUBJECT_TO 17, OVERRIDES 11, EXCEPTION_OF 4.
+- Unresolved cue sentences: 423. Clauses with has_inline_exception: 305.
+- Cue sentences with an explicit resolved clause reference: 17.
+
+SKIPPED/DEVIATIONS:
+- Cue edges use only explicit clause references (R1-R3). A cue sentence whose only resolved reference is a defined term (R4) is an unresolved cue, not an edge. Otherwise "Notwithstanding ... Insured Person" became OVERRIDES to a definition.
+- R1 does not match hyphenated section forms such as "Section B-2.9" (refs.py, not changed; flagged for a later fix).
+- HAS_NOTE follows the parent rule literally (any child of a parent with >=80 chars of body text, cap 3 per source), so it is numerous (1195).
+- `method` is limited to rule | structure | term for now; E2 adds llm.
+
+QUESTIONS: none
+
+## STEP E1-FIX: hyphenated section refs, PARENT_CONTEXT, true-note HAS_NOTE
+
+STEP: E1-FIX
+DONE:
+- `src/policycheck/ingest/refs.py`: R1 accepts a letter with "." or "-" ("B-1.1" -> key "B.1.1"); the match stops before "(". `normalize_key` reads "B-1" as "B.1". Tests in `tests/test_refs.py`.
+- `src/policycheck/ingest/link.py`: new edge type PARENT_CONTEXT (parent clause with >= 80 characters of body, weight 0.4 for E3). HAS_NOTE only for note headings: Note(s), Special Condition(s), Proportionate Deduction, or a bare "Condition(s)" (<= 3 words); "Condition Precedent..." is never a note. Tests in `tests/test_link.py`.
+- `src/policycheck/index/schema.sql`: PARENT_CONTEXT added to the type check; the constraint is dropped and recreated on each rebuild so an existing table picks it up.
+
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 256 passed, 3 deselected (live). PASS
+- `ingest refs`: GATE PASS. Overall wording R1+R2 92.4% (of 132) -> 91.2% (of 159). HDFC 100% (of 15) -> 90.5% (of 42). Unresolved refs 24 -> 28.
+- `index --rebuild`: clause_edge 3375 = edges.jsonl per type. PASS
+
+NUMBERS (before -> after):
+- USES_DEFINITION 2294 -> 2294; HAS_NOTE 1195 -> 66; PARENT_CONTEXT 0 -> 591; LIMITED_BY_TABLE 93 -> 93; REFERS_TO 81 -> 102; SUMMARISED_BY 193 -> 193; SUBJECT_TO 17 -> 19; OVERRIDES 11 -> 11; EXCEPTION_OF 4 -> 6. Total 3888 -> 3375.
+- Unresolved cue sentences: 423 -> 418. Clauses with has_inline_exception: 305 -> 303.
+- HAS_NOTE targets "Condition Precedent": 0.
+
+SKIPPED/DEVIATIONS:
+- Still unresolved hyphen refs: "Section B-2.9" (HDFC, 3x) and "Section E-1" (HDFC, 1x) point to clauses not present in the segmented wording.
+- Concern, not changed: the sibling rule links every clause under one parent to a note sibling (e.g. "Fraud" and "AYUSH Hospital" -> "Note: 1.1 Note i. PROPORTIONATE PAYMENT CLAUSE", a room-rent note). Cap 3 per source limits it, but these are noisy. A note should probably attach only to clauses it names; decide before E3.
+- HAS_NOTE targets are not parent-child in the note sense: the parent is used only when its own heading is a note heading.
+
+QUESTIONS: Should a sibling note attach to every sibling under its parent (current) or only to clauses it refers to?
+
+## STEP E1-FIX2: sibling notes attach only to relevant clauses
+
+STEP: E1-FIX2
+DONE:
+- `src/policycheck/ingest/link.py`: a sibling note attaches to a clause only when (ii) the clause immediately precedes the note in document order, or (i) the note names the clause's section number, or the clause's title (first 4 heading words) shares a content word with the note. Content words: >= 4 letters, minus stopwords and generic words (policy, insured, person, company, cover, benefit, expenses, claim, hospital*, admission, medical, ...). A note-headed parent attaches to its children only under (i).
+- Tests in `tests/test_link.py`: "Fraud" sibling gets no edge; "Room Rent" gets the proportionate-payment note; a sibling named by section number gets the note.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 256 passed at this step (before E2 tests).
+- `index --rebuild`: clause_edge 3317 = edges.jsonl per type.
+NUMBERS:
+- HAS_NOTE 66 -> 8 (before this fix: 1195 at E1, 66 after E1-FIX; 31 with the first version of this fix, 20 with the title rule, 8 with domain generic words). PARENT_CONTEXT 591. Total edges 3317.
+- The 8 HAS_NOTE edges: "Room Rent", "Emergency Care", "In-Patient Care", "ICU", "ICU Charges", "Network Provider", "In-patient Hospitalisation" (all to the UIIC note A.1.1), "Simpler version" (ABHI).
+DEVIATIONS:
+- Generic words are extended with hospital/hospitalisation/admission/admitted/medical (domain words in most wordings), and clause titles use the first 4 heading words, because definition headings carry body text.
+- Parent-child note rule: applied as (i) only.
+
+## STEP E2: LLM exception pass and edge QA tools
+
+STEP: E2
+DONE:
+- `src/policycheck/ingest/link_llm.py`: candidate builder (exclusions, same-section benefits and conditions, heading noun overlap; ranked by shared nouns then same section; max 12); `ExceptionLink`; `run_link_llm` (role facets, call_structured; accepts target in candidates, not self, confidence >= 0.7; method llm); `dry_run` (counts, candidates, estimate through `estimate_cost` with the facets price; no call); `append_edges` (dedupe on src,dst,type).
+- `src/policycheck/llm/prompts/link_exception.md`: the system prompt from the plan.
+- `src/policycheck/ingest/edge_qa.py`: stats table (type x method), reproducible sample, edge_qa_<type>.csv with empty `correct`, precision from filled CSVs, clause in/out view.
+- `src/policycheck/cli.py`: `ingest link-llm [--limit] [--dry-run] [--apply]`; `edges stats|sample|precision|show`.
+- `src/policycheck/ingest/link.py`: Method adds "llm"; schema method check adds "llm" (constraint recreated on rebuild).
+- Tests: `tests/test_link_llm.py` (fake call only), `tests/test_edge_qa.py`.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 273 passed, 3 deselected (live). PASS
+- No API call anywhere: the LLM pass is only run with --dry-run; tests replace call_structured. PASS
+NUMBERS:
+- Dry run (no call): 418 sentences; candidates mean 12.0, max 12; est. input 692,947 tokens; output 33,440; est. cost $0.0860 (claude-haiku-5-5, input at full price).
+- `edges stats`: OVERRIDES 11, EXCEPTION_OF 6, SUBJECT_TO 19, USES_DEFINITION 2294, HAS_NOTE 8, PARENT_CONTEXT 591, LIMITED_BY_TABLE 93, REFERS_TO 102, SUMMARISED_BY 193; total 3317 (all method rule, structure or term).
+DEVIATIONS:
+- Dry-run cost counts input at full price (prompt caching not counted), so it is an upper bound on input cost.
+- Output tokens are estimated at 80 per call.
+- Edges use `llm` method only after `--apply`; proposed edges go to edges_llm_proposed.jsonl by default.
+LIVE COMMANDS FOR MANAV (not run here):
+- `uv run policycheck ingest link-llm --dry-run`
+- `uv run policycheck ingest link-llm --limit 20` (writes edges_llm_proposed.jsonl)
+- `uv run policycheck ingest link-llm --apply` (after review; then `uv run policycheck index --rebuild`)
+- `uv run policycheck edges sample --type EXCEPTION_OF --n 20`, fill `correct` with y/n, then `uv run policycheck edges precision`
+QUESTIONS: none
+
+## STEP E3 (incl. Part 0)
+
+STEP: E3 (with Part 0 reference fixes)
+DONE:
+- Part 0, `src/policycheck/ingest/refs.py`: `extract_name` (parenthesised name or dash/colon name, up to 6 words, stops at punctuation; "(k)" is not a name); `name_anchor` (rapidfuzz token_set_ratio >= 85 against the clause heading; key candidates first, then all wording clauses of the policy); `_is_exact` (exact printed number beats group-alias keys); both wired into `resolve_section` before the tie-break chain.
+- Part 0 tests in `tests/test_refs.py`: (a) B.1 "Base Coverage" beats B.g2.1 "Travel Expenses"; (b) C.g3.3 "Specific Exclusions" beats C.2 "Standard Exclusions"; name search without a key match; exact-first without a name; name extraction.
+- `src/policycheck/retrieve/expand.py`: candidates (out-edges, in-edges of OVERRIDES/EXCEPTION_OF into primaries, 2nd hop on OVERRIDES/EXCEPTION_OF/USES_DEFINITION), score = w * 1/log2(2+indegree) * (0.5 + 0.5 rel), must-include up to 3, budget by clause count and bge tokens, weak-type drop, `Expansion` model with via/evidence.
+- `config.py` + `config.yaml`: `expansion:` section (weights incl. PARENT_CONTEXT 0.4, budgets, toggles use_in_edges / types_enabled).
+- `retrieve/pipeline.py`: setup d (a + expansion over final_k primaries); `facets_override` and `load_facets_file`; rel = (max cosine over chunks + 1)/2; tokens from the bge tokenizer.
+- `answer/context.py` (`context_rows`, ClauseRow via/evidence/has_inline_exception), `answer/verdict.py` (via/evidence/inline_exception attributes in setup d only), `llm/prompts/verdict.md` (dependency rule).
+- `eval/trace.py`, `eval/runner.py` (setup d, dependency types), `eval/metrics.py` (dependency_closure_recall, exception_recall, verdict_accuracy_exception, tokens_added_mean, classify_failure taxonomy, via_contribution), `eval/report.py` (rows + "Expansion contribution" table).
+- `cli.py`: `ask --setup d` (expansions printed before verdict), `--facets-file`; `render.py` `render_expansions`.
+- `data/cases/demo_facets_knee.json` (3 facets, knee scenario facts).
+- Tests: tests/test_expand.py (18), tests/test_context_expansion.py, tests/test_eval_metrics_e3.py, tests/test_retrieve_pipeline.py, tests/test_eval_runner_d.py.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 318 passed, 3 deselected (live). PASS
+- `uv run policycheck edges show hdfc-optima-secure:wording:B.2.3`: OVERRIDES [rule] -> C > C.g3.3 :: Specific Exclusions; REFERS_TO [rule] -> B > B.1 :: Base Coverage. PASS
+- setup a0 retrieval output (4 scenarios, ranked ids, scores, per-facet) byte-identical before and after E3 (scratchpad baseline_a0). PASS
+- No LLM call anywhere: facets and verdict are mocked in tests; the demo uses --retrieval-only with --facets-file. PASS
+NUMBERS:
+- `ingest refs` gate: PASS. WORDING R1+R2: abhi 96.1% (of 76), bajaj 100.0% (of 18), hdfc 90.5% (of 42), icici 100.0% (of 5), tata 71.4% (of 21), uiic 0.0% (of 0); overall 92.0%.
+- `ingest link` edges (was E2): OVERRIDES 11 (11), EXCEPTION_OF 7 (6), SUBJECT_TO 17 (19), USES_DEFINITION 2294 (2294), HAS_NOTE 8 (8), PARENT_CONTEXT 591 (591), LIMITED_BY_TABLE 93 (93), REFERS_TO 97 (102), SUMMARISED_BY 193 (193); total 3311 (3317).
+- Demo knee case (retrieval-only, facets file): 8 expansions, 811 tokens; no must-include edge (none of the 5 primaries has an OVERRIDES or EXCEPTION_OF edge). Expansion timings: expand 17.8 ms.
+DEVIATIONS:
+- The verdict system prompt for a0/a now also contains the dependency paragraph (verdict.md is one prompt; an existing test asserts the system prompt equals the whole file). Verdict cache keys for a0/a change once; no clause carries a via tag in those setups, so behaviour should be unchanged. Live a0/a verdicts will re-bill once.
+- rel uses (max cosine + 1)/2 as specified; bge cosines cluster, so rel is 0.65-0.8 in practice and weak-type drops rarely fire. A reranker (V2) should replace it.
+- Hop-2 candidates name a hop-1 clause as via; that clause is not always in the context (e.g. A.g2.20 via A.g2.22), so the via attribute can point outside the prompt.
+- Changed edge counts vs E2 come from the name-anchor retargeting; only B.2.3 was hand-checked, the other changed edges were not audited.
+- Ablation rows are run by editing config.yaml (use_in_edges, types_enabled), not by CLI flags.
+- Not run live: `ask --setup d` and `eval --setup d` need the facets and verdict LLM calls.
+LIVE COMMANDS FOR MANAV (not run here):
+- `uv run policycheck ask --policy hdfc-optima-secure --setup d "My father is 62, admitted for knee replacement 18 months after we bought the policy, took a private room at 7000 per day, sum insured 5 lakh"`
+- `uv run policycheck eval --setup d --split dev` (then `eval compare <a run> <d run>`)
+QUESTIONS: none
+
+## STEP E3-FIX
+
+STEP: E3-FIX (expansion flood)
+DONE:
+- `retrieve/expand.py`: hop 1 = all enabled types from primaries (USES_DEFINITION never followed FROM a definition clause); hop 2 = only OVERRIDES/EXCEPTION_OF from hop-1 clauses; per-type caps (`expansion.type_caps`); rel = min-max of raw cosine over the case's candidates, per query, max over queries; rel drop now also for USES_DEFINITION; x1.3 bonus for a definition referenced by >= 2 primaries (before damping); `Expansion.path` (primary -> ... -> clause) and via_label built from it; `inline_exception_notes` for flagged primaries.
+- `config.py`/`config.yaml`: type_caps, weak_types incl. USES_DEFINITION, second_hop_types [OVERRIDES, EXCEPTION_OF].
+- `retrieve/pipeline.py`: raw cosine relevance, clause types from the policy, `RetrievalResult.inline_notes`.
+- `answer/render.py`, `cli.py`: notes printed as "! inline exception in <clause>: <sentence>".
+- `data/cases/demo_facets_protect.json` (1 facet: specific exclusions list non-medical items excluded).
+- Tests: test_expand.py (hop-2 definitions blocked, definition-source blocked, flood cap, cap-0 off, shared bonus, normalised rel, weak USES_DEFINITION drop, inline note, full path via), test_retrieve_pipeline.py (clause-type stub).
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 328 passed, 3 deselected (live). PASS
+- a0 retrieval baseline still byte-identical. PASS
+NUMBERS:
+- Knee demo: 4 expansions (3 definitions at the cap + B.1.1 via REFERS_TO), 459 tokens; was 8 expansions, 811 tokens.
+- Protect demo: C.g3.3 is primary rank 1; B.2.3 enters via OVERRIDES in-edge in the must-include slot; 4 expansions, 333 tokens.
+DEVIATIONS:
+- Excl02 "shall not be applicable for claims arising due to an Accident" is not reported: the cue patterns (E1 CUE_PATTERNS) do not match "not be applicable", and Excl02 is not flagged has_inline_exception. Notes shown are the flagged ones (Excl01, B.g4.1, C.g3.3).
+- No score floor was added: the caps alone left the knee demo at 4 of 8 slots.
+- Via path is written primary-outward; an in-edge candidate reads "OVERRIDES <primary>", with the edge direction in `direction`.
+LIVE COMMANDS FOR MANAV (not run here):
+- uv run policycheck ask --policy hdfc-optima-secure --setup d --facets-file data/cases/demo_facets_protect.json "Claim for non-medical expenses under the Protect Benefit" (needs the LLM verdict unless --retrieval-only)
+QUESTIONS: none
+
+## REVIEW FIX (E3, reviewer)
+- retrieve/expand.py: definition candidates whose in-degree is in the policy's top decile are dropped, even when several primaries share them. Hub damping alone let "Sum Insured", "Policy Schedule" and "Insured Person" fill the definition cap. Test: test_top_decile_definition_hubs_are_dropped_even_when_shared.
+- ingest/link.py: the OVERRIDES / inline-exception cue now also matches "shall/will not be applicable". HDFC Excl02 "shall not be applicable for claims arising due to an Accident" is now flagged as an inline exception.
+- Knee demo: 1 expansion (B.1.1 via REFERS_TO), plus 3 inline-exception notes. Protect demo: B.2.3 via OVERRIDES in the must-include slot, plus 2 definitions.
+- pytest: 329 passed, 3 deselected.
+
+## STEP V2-SPARSE
+
+STEP: V2-SPARSE (sparse half of the dual index, setup b = a + BM25 fused with RRF)
+DONE:
+- `src/policycheck/index/tokenize.py`: one tokenizer for documents and queries (NFKC, lowercase, section and excl codes kept whole, hyphenated words joined, thousands separators stripped, light plural stemming, small stopword list; not, no, nor, except, unless kept).
+- `src/policycheck/index/bm25.py`: `BM25Index` (Okapi, k1 and b from config `sparse`), written out in full, no new dependency. `score`, `top`, `matched_terms`.
+- `src/policycheck/retrieve/sparse.py`: one BM25 index per policy over clauses; document text = "product | section_path | heading\n text"; cache keyed by (policy_id, corpus_version), corpus_version = hash of (clause_id, length(text)); a changed corpus drops the old index. `sparse_search(query, policy_id, k, conn, settings)`.
+- `src/policycheck/retrieve/fuse.py`: `rrf(rankings, k)`, score = sum 1/(k+rank), ties by best individual rank then clause_id.
+- `src/policycheck/retrieve/pipeline.py`: setup b (per facet: dense top pool_k and BM25 top pool_k -> RRF -> top pool_k -> round-robin merge). `expansion.base_setup: a|b` (default a) decides the base for setup d. `RetrievalResult` gains `dense_per_facet` and `sparse_per_facet` (filled for b and d-on-b only). timings_ms gets `sparse` and `fuse` only for those setups.
+- `src/policycheck/eval/trace.py`, `eval/runner.py`: `--setup b` accepted; RankEntry gets `sparse_per_facet` and `fused_per_facet` next to the dense `per_facet`.
+- `src/policycheck/eval/labelhelper.py`, `cli.py`: the keyword list is now BM25 (`bm25_candidates`, the sparse search); `keywords()` and `keyword_candidates` removed.
+- `src/policycheck/cli.py`: `ask --setup b` (with `--facets-file` as for d); new `policycheck sparse --policy P "<query>"` (top 10, scores, matched tokens, index size and build time).
+- `src/policycheck/config.py`, `config.yaml`: `sparse: {k1: 1.5, b: 0.75}`, `fusion: {rrf_k: 60}`, `expansion.base_setup: a`.
+- Tests: test_tokenize.py (each rule, must-not-change), test_bm25.py (hand-computed 3-doc example, arithmetic in the docstring), test_fuse.py (hand-computed RRF example and ties), test_sparse.py (fake DB: header, table rows, cache and invalidation), test_rank_log_b.py, test_eval_setup_b.py (mocked facets, real index, `eval compare` reads the run back), additions to test_retrieve_pipeline.py (b, base-b d, a/a0 never touch BM25) and test_label_helper.py.
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 368 passed, 3 deselected (live). PASS
+- a0 and a: retrieval output unchanged (test_a_and_a0_never_touch_bm25_and_keep_their_output_shape; existing a0 recall test). PASS
+- `uv run policycheck sparse --policy hdfc-optima-secure "joint replacement waiting period"`: ran, top 10 printed (below). PASS
+NUMBERS:
+- BM25 build, cold cache, one run each (scratch script, not in repo): abhi-activ-one-max 974 clauses 260.5 ms, 3.57 MB; bajaj-health-guard 641 / 137.9 ms / 1.95 MB; hdfc-optima-secure 322 / 114.7 ms / 1.40 MB; icici-elevate 559 / 174.4 ms / 2.17 MB; tata-medicare-premier 237 / 90.1 ms / 1.22 MB; uiic-ihip 308 / 85.0 ms / 1.16 MB. All six: 862.6 ms and 11.2 MB of index memory; process peak RSS 55.7 MB.
+- Warm lookup (version check only, largest policy): 81.6 ms. Each sparse_search call runs the version query, so this cost is paid per facet per case. Not optimised.
+- Label helper, "knee replacement waiting period" on hdfc-optima-secure, top 5. Before (keyword count): A.17 Grace Period, A.29 Migration, A.34 Portability, A.40 Renewal, A.g2.30 Waiting Period. After (BM25): C.1 Waiting Periods, A.g2.30 Waiting Period definition, B.2.12 PED waiting period modification, Excl02 Specified Disease/Procedure waiting period, Excl03 30-day waiting period.
+- Knee demo, merged top 10 (retrieval-only, facets from data/cases/demo_facets_knee.json). Setup a: Excl02, A.41 Room Rent, Excl01, A.g2.30, B.g4.1, A.35, Excl03, B.1.1.1, B.g3.1, B.2.2. Setup b: Excl02, B.1.1.1, Excl01, B.g3.1, B.g4.1, Excl03, B.g4.2, A.35, B.g3.2, A.g2.5. Excl02 is rank 1 in both (dense 1; BM25 2 for facets 1 and 3). In b, B.1.1.1 Other Expenses rises 8 -> 2 (BM25 rank 1 for the room-rent facet), B.g3.1 9 -> 4, Excl03 7 -> 6. A.41 Room Rent definition falls out of the top 10 (dense 1, BM25 14 for the room-rent facet, so RRF ranks it below clauses found by both lists). A.g2.30 falls out too.
+- Clauses mentioning "joint replacement": only one in hdfc-optima-secure, C.t7r4 (a Hydrocele/Rectocele table row). It is absent from the merged top 30 in both a and b, so nothing with that wording moved up in b.
+- `policycheck sparse` on "joint replacement waiting period" top 3: C.t7r4 (matched: joint, replacement; score 13.52), C.1 Waiting Periods (9.14), A.g2.30 (8.84). Rare words outweigh "waiting" and "period", so a table row with both rare words ranks first.
+SKIPPED/DEVIATIONS:
+- Plural stemming: the spec says drop "s" when len > 4, but its own example says "days" -> "day" is fine. Implemented len > 3, so "days" -> "day" and "has", "was", "bus" stay.
+- RankEntry gained two fields (sparse_per_facet, fused_per_facet). For a and a0 they serialise as {} in traces.jsonl, so their trace bytes change by those keys. Retrieval output (ranked list, per_facet, timings keys) is unchanged and tested.
+- `sparse_search` takes optional `conn` and `settings` in addition to the spec's arguments, since it needs the DB connection and config.
+- Tests that used "b" as the example of an unknown setup now use "z" (test_cli.py x2, test_retrieve.py x1). Protected files not touched.
+- Not run: `ask --setup b` without --facets-file and any `eval --setup b` without a mocked facets call (both make the live facets call). Covered by the mocked test instead.
+- The side-by-side table was produced by a scratch script outside the repo (rank annotation via BM25 top 30 per facet), not a CLI command.
+QUESTIONS: none
+
+## STEP REVIEW-FIX (R1-R4)
+- FIX-R1 (link.py): a typed cue or SUMMARISED_BY reference that resolves to a container no longer fans out. It goes to a specific child the sentence names (ExclNN via the R2 ref, sub-letter "(k)", or heading token_set_ratio >= 85), else the container clause itself, else the cue stays unresolved (reason container_no_specific_target). A cue sentence with an ExclNN code sends its typed edge to that code only; other section refs become REFERS_TO at most. Plain REFERS_TO fan-out capped at 3.
+- FIX-R2 (link.py): page-proximity fallback removed. LIMITED_BY_TABLE needs a named annexure with a matching table group, or "table below" with >= 2 shared content words; cap 5 rows; else reason table_not_named.
+- FIX-R3 (refs.py): a captured name that matches no candidate heading or defined term (token_set_ratio >= 85, or acronym of the heading/term) is left unresolved (reason name_mismatch). Nested parentheses in names are now read ("(Pre-Existing Disease (PED))").
+- FIX-R4 (segment.py, tables.py, link.py, schema.sql, config): tables where >= 70% of cells are short non-numeric phrases, with no numeric column and no attribute header, become one list_item clause per cell ("<governing prose heading>: <cell>", section_no "<parent>.t<n>i<k>"). PART_OF edge list_item -> nearest preceding prose clause (weight 0.9, cap 1). Numeric-only rows carry "Row label" and the table heading.
+- Refs gate: PASS. Overall wording 95.8%; abhi 98.0 (of 100), bajaj 100 (18), hdfc 90.5 (42), icici 100 (5), tata 94.0 (84), uiic 100 (14). Name-mismatch guard flipped 5 refs to unresolved.
+- Edge stats before -> after: OVERRIDES 14->9, EXCEPTION_OF 7->7, SUBJECT_TO 17->11, USES_DEFINITION 2294->2349, HAS_NOTE 8->8, PARENT_CONTEXT 591->591, LIMITED_BY_TABLE 93->27, REFERS_TO 94->93, SUMMARISED_BY 193->193, PART_OF 0->197, total 3311->3485.
+- Clauses table_row -> table_row / list_item: abhi 508->500 / 26; bajaj 417->406 / 24; hdfc 155->141 / 45; icici 256->256 / 0; tata 97->59 / 76; uiic 173->163 / 26; total 1606->1525 / 197.
+- hdfc-optima-secure:wording:C.t7i14 "Specified Disease/Procedure waiting period: Joint replacement surgeries" -> PART_OF Excl02.
+- Knee demo (setup b and d, base b): C.t7i14 ranks 1; Excl02 (its PART_OF target) ranks 4.
+- Protect demo (setup d, base b): top 10 still dominated by D.t17 numeric-start rows (not numeric-only, so serialisation kept); B.2.3 added via OVERRIDES from C.g3.3. Open issue.
+- Edge QA sample: data/processed/edge_qa_after_fix.md (seed 7, 20 per type).
+- Tests: 371 passed, 3 deselected. Updated test_link (container fan-out, table-below), test_refs (acronym/mismatch added; hyphen fixture gets a heading), test_segment (table-row fixture changed to an attribute header; list-grid and numeric-row tests added). No a0/a regression test needed changes.
+- Deviations: base_setup set to b only for the setup-d runs (temporary edit, restored to a). docs/ not updated (out of scope): ARCHITECTURE still lists the old enums.
+
+## STEP P1: reranker, setup c, expansion rel from the reranker, k-sweep
+- Done: src/policycheck/retrieve/rerank.py (CrossEncoder BAAI/bge-reranker-base, lazy load, mps or cpu, max_length 512, batch 16, text cut to 2,000 chars, sigmoid scores; on-disk score cache under .cache/rerank/ keyed by sha256 of model, max_length, query, clause_id and clause text).
+- Done: pipeline.py setup c (b per facet, rerank the fused top 30, per-facet order by reranker score, round-robin merge; RetrievalResult.rerank_scores, fused_per_facet, rerank cache counts, timings "rerank"); setup d on base c (expansion rel = reranker score, max over facets, then min-max over candidates). config: rerank block, expansion.base_setup default c.
+- Done: trace/rank log (reranked_per_facet, fused_pool_clause_ids), metrics (recall@30 of fused pool, latency rows for sparse, fuse, rerank, expand, rerank cache counts), report (sweep table, rank-log reranked column), `eval sweep` (k_sweep.csv, traces_k<k>.jsonl, summary.md), `ask --setup c`, `rerank` debug command.
+- Tests: tests/test_rerank.py, tests/test_retrieve_rerank.py, tests/test_eval_sweep.py, tests/test_eval_latency_p1.py added; tests/test_retrieve_pipeline.py fixture gained fake reranker and BM25 (default base is now c). Full suite: 405 passed, 3 deselected.
+- Real check (no LLM; facets from --facets-file; reranker local): knee, setup c cold: rerank 7315 ms (model load + 90 pairs), warm: rerank 2.6 ms (90 cache hits). Setup c top 10 differs from b: C.t7i14 "Joint replacement surgeries" is b rank 1 and c rank 26 (c rank 11 inside its facet; reranker scores it 0.44 vs Excl02 0.93).
+- Real check setup d (base c), knee: 2 expansions (A.g2.5 via USES_DEFINITION, B.1.1 via REFERS_TO rel 0.21), expand 4977 ms. Protect (hdfc-optima-secure, "Claim for non-medical expenses under the Protect Benefit"): 0 expansions; top 10 dominated by D.t17 numeric table rows (open issue carried from earlier runs).
+- Deviations: rerank cache key includes max_length (in addition to the spec's model, query, clause id and text sha) so a max_length change cannot serve stale scores. Sweep takes no --facets-file (facets come from the LLM cache). Sweep on the dev split was run with --retrieval-only and scored nothing: cases.jsonl has no labelled dev cases yet. No live sweep run.
+
+## STEP P2: answer trust (Part 0: P1 follow-ups; Part 1: quotes, reasoning, cost math, abstention, confidence, provenance)
+
+STEP: P2 (Part 0 and Part 1)
+DONE:
+- Part 0a, PART_OF in-edges: `retrieve/expand.py` takes in-edges of type PART_OF into each primary (list items). At most `expansion.part_of_in_cap` (2) per primary, by relevance (reranker under base c, embedding otherwise). Via PART_OF, evidence = the list item text, path [primary, item]. `config.py`/`config.yaml`: `part_of_in_cap: 2`, PART_OF type cap 1 -> 2. `retrieve/pipeline.py`: under base c a list item is scored on its own heading (`clause_headings`), see deviations.
+- Part 0b, graph cache: `index/graph.py` `load_graph` caches per policy_id; the version is (edge count, total edge text length), one cheap query per call. `clear_graph_cache()`.
+- Part 0c: `tests/test_eval_runner_d.py` uses a fake reranker. `pyproject.toml`: marker `model`, addopts `-m 'not live and not model'`. One `model` test: `tests/test_eval_runner.py::test_retrieval_only_a0_recall_matches_a_direct_db_query` (real bge). `tests/test_label_helper.py` uses a fake encoder (it loaded bge before).
+- `llm/prompt_files.py`: `prompt_version(name, prompts_dir)` = sha256(file text)[:12]. `llm/provenance.py`: `Provenance` (prompt versions for facets and verdict, model ids, sha256 of config.yaml, reasoning flag), recorded in every trace and in summary.md; `eval compare` prints them and warns on a prompt-version difference.
+- `answer/verdict.py`: `ReasoningStep` (5 literal steps, note cut to 60 words), `VerdictOutput.reasoning` first in the schema; `VerdictOutputNoReasoning` for `answer.reasoning: false`; the prompt's steps section is dropped for the ablation. `llm/prompts/verdict.md` explains the 5 steps and the OVERRIDES/EXCEPTION_OF check.
+- `answer/verify.py`: rapidfuzz partial_ratio on normalised text; >=90 verified, 75-90 partial, <75 failed. Failed quotes are not supporting; partial are kept. `CheckedFinding` in the trace.
+- `answer/costmath.py`: `compute_cost(facts, params, clause_texts)` -> `CostResult` (payable_inr, deduction_inr, steps, assumptions, missing, reason). Waiting period, room-rent cap (min of the two caps, proportionate ratio on the whole bill), co-pay, sub-limit; rounding to the nearest rupee at each step.
+- `answer/abstain.py`: gate1 (best primary reranker score < answer.tau 0.30: verdict call skipped), gate2 (model insufficient), gate3 (no supporting finding after verification). Gate results in the trace.
+- `answer/confidence.py`: points rule in the docstring; High needs points >= 6 and max_rerank >= 0.60; abstained is Low.
+- `answer/answer.py`: `answer_claim()` runs gates, verification, cost math and confidence. `eval/runner.py` and `cli.py ask` both use it.
+- `answer/render.py`: `render_answer` in the order facts, clauses (+expansions), reasoning, verdict + confidence + gates, findings with [verified NN] marks, cost math, missing facts, timings + prompt versions.
+- `eval/metrics.py`, `eval/report.py`: quote_verified_rate, abstention_rate, false_abstention_rate, payable_match (within 1%), calibration table; unsupported-answer part 2 uses verified quotes only.
+- Tests: test_costmath.py, test_verify.py, test_abstain.py, test_confidence.py, test_prompt_version.py, test_reasoning_schema.py, test_expand_part_of.py, test_graph_cache.py, test_eval_p2_metrics.py, test_answer_cost.py. Changed: test_eval_runner.py (verbatim quote in the mock; checks the new trace fields), test_eval_runner_d.py (fake reranker), test_label_helper.py (fake encoder).
+CHECKS:
+- `uv run pytest -q -p no:warnings`: 465 passed, 4 deselected (3 live, 1 model). PASS
+- `uv run pytest -q -p no:warnings -m model`: 1 passed (the real embedding model). PASS
+- Knee setup d, retrieval-only, facets file: C.t7i14 "Joint replacement surgeries" via PART_OF -> Excl02 is in the expansions. PASS
+- Costmath on the knee facts: 142857 then 114286 with a 20% co-pay (below). PASS
+- Full `ask` with the verdict call replaced by a canned reply (scratch script outside the repo, no API key): output in the required order. PASS (pipeline only; the canned reply is not a model answer)
+NUMBERS:
+- Knee setup d, retrieval-only: expansions "C.t7i14 via PART_OF Excl02 | score 0.900 | rel 1.00", "C.t7i17 Hysterectomy via PART_OF Excl02 | score 0.532 | rel 0.18", "A.g2.5 via USES_DEFINITION B.1.1.1". 3 added, 165 tokens (before: 2 added, 381 tokens, with B.1.1 REFERS_TO).
+- Expand stage, knee, warm, before: 11.3 and 12.4 ms. After: 11.5, 13.3 and 13.0, 15.8 ms (same order; the extra work is the reranker's cache hits on the new candidates).
+- Expand stage, cold (first call in a process that needs new reranker pairs): 4.1 to 4.7 s, all the cross-encoder model load. That is the 5 s in the plan, and the graph cache does not change it.
+- Graph load per call: rebuilt, 3.3 to 11.2 ms before; cached, 0.7 ms after (first call 4.1 ms).
+- Costmath, knee facts (SI 500000, room rent 7000/day, cap 1% of SI, bill 200000 set by hand, proportionate note):
+  room-rent allowance = min(1.0% of 500000) = 5000 per day
+  proportionate deduction: ratio = 5000 / 7000 = 0.714286; 200000 * ratio = 142857 (deduction 57143)
+  payable_inr 142857; with a 20% co-pay, round(142857 * 0.8) = 114286.
+- Confidence and gates are only computed on the canned reply here, so no calibration number exists yet.
+SKIPPED/DEVIATIONS:
+- PART_OF list items under base c are scored on their own heading, not the full text. The full text (header line repeats the governing rule) ranked the siblings almost at random: for the specified-disease facet, Dilatation and curettage 0.162, Joint replacement 0.124. On the heading alone, Joint replacement scores 0.855 and the others about 0.003. The embedding path (bases a and b) still uses the full chunk text.
+- type_caps PART_OF raised 1 -> 2 so that part_of_in_cap = 2 can apply (the cap is per type across all primaries).
+- Side effect on the knee demo: the new list items push out REFERS_TO B.1.1 (Hospitalization Expenses), which was in the expansion before. Its normalised rel now falls under weak_min_rel or the budget. Not re-tuned.
+- Gate1 needs reranker scores (setup c, or d on base c). Setups a, b and d on base a/b record it as not evaluated.
+- Supporting findings = verified + partial quotes; the unsupported-answer rate counts verified only (as asked). Quote metrics use the checked list.
+- Costmath: the proportionate ratio is applied to the whole bill (assumption recorded). A room-rent excess with no proportionate wording gives payable None (missing), not a guess. Sanity check: numbers not found verbatim in the clause text are listed as assumptions (loose: "1" matches any 1).
+- tau = 0.30 is a starting value, not tuned on dev (no labelled dev cases yet).
+- answer.reasoning false removes the steps section from the prompt as well as the schema field (so the ablation changes the prompt too). The trace records reasoning_enabled.
+- Prompt versions recorded: facets and verdict (the two prompts the eval path loads); link_exception is an ingest prompt.
+- No live LLM call (no API key). The reasoning on/off ablation, the verdict quality and the confidence calibration are not measured.
+- tests/test_eval_runner.py's a0 integration test (real bge) is now deselected by default (the `model` marker), so the default run no longer loads the embedding model.
+QUESTIONS: none
+
+## STEP P4: product API and web app (2026-12-03)
+- DONE: src/policycheck/api/{app.py, ask.py, answer_cache.py, __init__.py}; FastAPI routes GET /api/policies, GET /api/clause/{id}, POST /api/ask (SSE: facts, clauses, expansions, reasoning, verdict, cost, done; error {stage, message}), POST /api/compare.
+- DONE: facts-keyed exact answer cache (.cache/answers/), key = sha256 of facts, policy, setup, prompt versions, config hash, clause-table version (count + max-id hash). Scenario text is not in the key (semantic cache banned; comment in answer_cache.py).
+- DONE: web/ (Vite + React + TS): Check a claim view (policy, setup, scenario, examples, staged progress, verdict card, findings with quote marks and clause drawer, clauses, dependency expansions, reasoning, cost table, facts) and Compare policies view. Plain CSS, light/dark, checked at 375 px.
+- DONE: deps fastapi, uvicorn (runtime), httpx (dev). .gitignore: web/node_modules/, web/dist/, .cache/answers/. README: "Run the app" section.
+- CHECKS: tests/test_api.py 14 passed (run alone). Real run: /api/policies lists 6; POST /api/ask hdfc-optima-secure, setup d, facets from data/cases/demo_facets_knee.json streamed facts, clauses (5), expansions (3 + 4 inline notes), then error {stage: verdict, message: "LLM not configured: set ANTHROPIC_API_KEY"}. npm run build: tsc -b && vite build succeeded.
+- DEVIATIONS: the facets are not in the cache key (the spec lists facts only), so two scenarios with identical facts but different facet queries share a cached answer; the replay shows the facets stored with the first answer. Verdict/cost/reasoning events are emitted together after the single answer_claim call, not during it. Without ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) the API never calls the SDK; the SDK's profile login is not detected.
+- NOTE: full suite on this run gave 8 failures in tests/test_eval_metrics.py, test_eval_p2_metrics.py and test_eval_report.py. They come from the other agent's in-progress edits to eval/ (metrics/report), not from P4 files. Not edited.
+QUESTIONS: none
+
+## STEP P3: evaluation (gap metrics, baselines, judge, statistics, repeats, table) (2026-12-03)
+- DONE: src/policycheck/eval/gap.py: Phase-0 gap (N = gold + dependencies; R = final context; G = one-hop graph neighbours of the primaries, out-edges plus in-edges of OVERRIDES, EXCEPTION_OF, PART_OF). Missed, recoverable, noise, taxonomy by clause_type and by reachability, and the go/no-go line in every summary.md. The trace carries primary_clause_ids, gap_neighbour_ids and clause_types, so a saved run is re-scored without the DB.
+- DONE: baselines/tokenmatch.py (tm: setup c, final_k raised until the bge-token count reaches setup d's context; target from --match-run or computed by running d; cap tm_cap_k), baselines/longcontext.py (lc: all wording clauses in clauses.jsonl order, one block with cache_control, 150k warning), baselines/agentic.py (agent: setup c primaries plus get_clause and search_clauses; manual loop; tool_choice auto; 8-call cap; one user message per turn of results), baselines/tokens.py.
+- DONE: llm/client.py: create_turn (tool turns through the gateway, logged, cached by request), list-valued user content for call_structured, bypass_cache_roles context manager (repeats bypass the verdict role only; facets stay cached).
+- DONE: eval/judge.py (role judge: claim split, per-claim faithfulness against the cited clauses only, sufficient_context; refuses a judge equal to the verdict model; judge.jsonl and the judge section of summary.md), eval/agreement.py (seeded judge_sample.csv with an empty human column; percent agreement and Cohen's kappa per judge type).
+- DONE: eval/stats.py (seeded percentile bootstrap, 1000 resamples; CIs on recall@5/10, verdict accuracy, citation P/R, unsupported rate, exception recall; paired difference with significance when the CI excludes 0), eval/repeats.py (mean ± sample sd), eval/table.py (results table; "no labelled cases").
+- DONE: runner accepts tm, lc, agent; CLI: eval --setup tm|lc|agent, --match-run, --repeats N, and the subcommands judge, judge-sample, agreement, table. compare prints paired differences against the first run. config.yaml: eval section.
+- CHECKS: uv run pytest -q -p no:warnings -> 552 passed, 4 deselected (baseline before P3: 479 passed). New tests: test_eval_gap, test_baseline_tokenmatch, test_baseline_longcontext, test_baseline_agentic (fake SDK), test_eval_judge, test_eval_agreement, test_eval_stats, test_eval_repeats, test_eval_table, test_eval_report_p3.
+- CHECKS: `policycheck eval --setup c --split dev --include-drafts --dry-run` -> 3 draft traces, status dry_run, no LLM, no summary. `policycheck eval table` with no runs -> "no labelled cases".
+- CHECKS: `policycheck eval --setup lc --split dev --include-drafts --retrieval-only` (real DB, no LLM): 3 traces ok; context 353 wording clauses of hdfc-optima-secure in clauses.jsonl order, 34119 bge tokens (under 150000, no warning).
+- NUMBERS: lc context 353 clauses, 34119 tokens (real command). Kappa example: 4 of 6 agree, kappa 0.333 (hand computed, test).
+- SKIPPED/DEVIATIONS:
+  - No live LLM call anywhere (no API key). tm, lc and agent verdicts, the judge and repeats are tested with mocks only; no live test marker was added.
+  - tm: the merged list holds pool_k (30) clauses, so the effective cap is min(40, 30). tm starts at final_k (5) and only raises it, as specified, so a case whose setup c context already has more tokens than setup d keeps k = 5 (overshoot, not lowered).
+  - lc: no retrieval and no facets call, so no facts and no cost math (the payable match counts as a miss, as for a0). Recall@k is not defined for lc (metrics return None). Document order comes from data/processed/clauses.jsonl (the DB has no ordinal column).
+  - agent: when gate 1 would abstain, no tool loop runs. In --retrieval-only runs agent behaves as c. The tool-loop turns are cached like other calls; repeats bypass them.
+  - repeats bypass is a process-level context manager, not a Settings field, because call_structured reads settings through load_settings().
+  - judge-sample --n is the total, split evenly between faithfulness and sufficient_context (not n per type). --runs takes a repeated flag or a comma list, not space-separated ids.
+  - gap go/no-go threshold (eval.gap_go_threshold = 0.5) is a placeholder, not a decided value.
+  - tests/test_eval_report.py: the expected recall@5 cell now carries its CI ("100.0% [100.0, 100.0]"), as the spec requires CIs on headline shares.
+  - Not touched: docs/, agent/, api/, web/, pyproject.toml, uv.lock, .gitignore, README.md, tests/test_review_s1_s3.py, tests/test_markers.py. (pyproject.toml and uv.lock show changes from the parallel agent, not from P3.)
+- QUESTIONS: none

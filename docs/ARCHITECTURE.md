@@ -3,14 +3,14 @@
 **"Is my claim covered?" for Indian health insurance.** A user describes a hospital claim. PolicyCheck answers Covered / Not covered / Partly covered for one specific policy. It cites the exact clauses, shows the cost math (for example, room rent capped at 1% of sum insured, with a proportionate deduction), and refuses to answer when the policy text doesn't support one.
 
 ## The gap this project fills
-Public insurance-RAG repos answer one question at a time and publish no accuracy numbers. **No public benchmark exists for claim decisions on Indian health policies with clause-level labels.** PolicyCheck ships:
-1. **PolicyCheck-Bench:** about 120 hand-labelled claim scenarios over 7 real policies, each with a gold verdict, gold clause IDs and, where relevant, the gold payable amount.
-2. **A measured comparison** of retrieval setups (a0 → d, plus a long-context baseline) on that benchmark, with confidence intervals.
+Public insurance-RAG repos answer one question at a time and publish no accuracy numbers. **No public benchmark exists for claim decisions on Indian health policies with clause-level labels.** PolicyCheck is built to ship (status as of 2026-12-02 in brackets):
+1. **PolicyCheck-Bench** [planned; 0 labelled cases so far]: about 120 hand-labelled claim scenarios over the indexed policies, each with a gold verdict, gold clause IDs and, where relevant, the gold payable amount.
+2. **A measured comparison** [harness built, no runs yet] of retrieval setups (a0 → d, plus a long-context baseline) on that benchmark, with confidence intervals.
 
 The benchmark and the comparison are the headline. The app is how a person uses it.
 
 ## Corpus
-7 policies from 7 insurers: 5 private and 1 public-sector. Each has a policy wording and, where the insurer publishes one, a Customer Information Sheet (CIS). The list, with UINs and SHA-256 hashes, is in `data/manifest.csv`. PDFs are never committed; they are fetched from the URLs in the manifest. Scale: about 300 pages and roughly 2–4k clauses.
+6 policies from 6 insurers are indexed (5 private, 1 public-sector); Niva Bupa is deferred because its server returned errors. Each has a policy wording and, where the insurer publishes one, a Customer Information Sheet (CIS). The list, with UINs and SHA-256 hashes, is in `data/manifest.csv`. PDFs are never committed; they are fetched from the URLs in the manifest. Scale: about 300 pages and roughly 2–4k clauses.
 
 ## Data flow
 
@@ -61,7 +61,7 @@ clause(clause_id PK,            -- "{policy_id}:{doc_type}:{section_no}", e.g. "
        section_no, section_path,-- "C > C.2 > C.2.1"
        heading, text,           -- cleaned text, the ONLY text the LLM ever reads
        page_start, page_end,
-       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|table_row|other
+       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|table_row|list_item|other
        defines_term NULL,       -- e.g. "Pre-Existing Disease"
        refs_raw  JSONB,         -- reference strings as found
        refs_out  TEXT[])        -- resolved clause_ids
@@ -77,12 +77,14 @@ Retrieval returns chunks. Everything downstream, including the metrics, is at **
 
 | Row | Setup |
 |---|---|
-| a0 | raw scenario as one dense query (shows what the facet step is worth) |
-| a | facets + dense |
-| b | a + BM25 per policy, fused with RRF (k=60) |
-| c | b + cross-encoder reranker (pool 30 → 5 per facet) |
-| d | c + cross-ref expansion + abstention gates |
-| LC | no retrieval: the whole policy wording in the prompt, same verdict prompt |
+| a0 [built] | raw scenario as one dense query (shows what the facet step is worth) |
+| a [built] | facets + dense |
+| b [built] | a + BM25 per policy, fused with RRF (k=60) |
+| c [built] | b + cross-encoder reranker (pool 30 → 5 per facet) |
+| d [built; base c] | c + cross-ref expansion + abstention gates |
+| LC [built] | no retrieval: the whole policy wording in the prompt, same verdict prompt |
+| tm [built] | token-matched: setup c with final_k raised until it uses as many tokens as d |
+| agent [built] | agentic: c's clauses + get_clause / search_clauses tools, max 8 calls |
 
 The facet step, verdict prompt, models and final k are identical across rows, so each comparison isolates one change.
 

@@ -43,7 +43,7 @@ def test_ask_help_shows_policy_setup_and_retrieval_flag() -> None:
 
 
 def test_ask_rejects_unknown_setup() -> None:
-    result = runner.invoke(app, ["ask", "x", "--policy", "p", "--setup", "b"])
+    result = runner.invoke(app, ["ask", "x", "--policy", "p", "--setup", "z"])
     assert result.exit_code == 2
 
 
@@ -64,5 +64,5 @@ def test_eval_help_lists_runner_flags_and_compare() -> None:
 
 
 def test_eval_rejects_bad_setup() -> None:
-    result = runner.invoke(app, ["eval", "--setup", "b", "--split", "dev"])
+    result = runner.invoke(app, ["eval", "--setup", "z", "--split", "dev"])
     assert result.exit_code == 2

@@ -178,7 +178,7 @@ def test_wording_table_rows_become_table_row_clauses_with_context() -> None:
     table = WordingTable(
         page=2,
         bbox=(0, 0, 10, 10),
-        rows=[["Body System", "Illness"], ["Eye", "Cataract"]],
+        rows=[["Body System", "Sum Insured"], ["Eye", "50,000"]],
         heading="Annexure II - List I",
     )
     pages = _pages("A. Operative Clause\nText.", "Continued on this page.")
@@ -186,8 +186,8 @@ def test_wording_table_rows_become_table_row_clauses_with_context() -> None:
     row = _by_section(clauses, "A.t1r1")
     assert row.clause_type == "table_row"
     assert "Under: Annexure II - List I" in row.text
-    assert "Columns: Body System | Illness" in row.text
-    assert "Row: Eye | Cataract" in row.text
+    assert "Columns: Body System | Sum Insured" in row.text
+    assert "Row: Eye | 50,000" in row.text
     assert row.section_path.endswith("Annexure II - List I")
     assert (row.page_start, row.page_end) == (2, 2)
 
@@ -332,3 +332,35 @@ def test_defined_term_ending_in_expenses_is_not_cut() -> None:
     term = "Pre-hospitalization Medical Expenses means Medical Expenses incurred before admission."
     assert _heading_display(" " + term) == term
     assert _heading_display(" Base Coverage Expenses incurred by the Insured Person are covered.") == "Base Coverage"
+
+
+def test_numeric_table_rows_keep_their_row_label_and_table_heading() -> None:
+    table = WordingTable(
+        page=2,
+        bbox=(0, 0, 10, 10),
+        rows=[["Plan", "Sum Insured"], ["", "5,00,000"], ["Gold", "10,00,000"]],
+        heading="Domiciliary Hospitalisation Limits",
+    )
+    pages = _pages("A. Operative Clause\nText.", "Continued on this page.")
+    clauses = segment_document(POLICY, "wording", pages, SegmentRules(), {2: [table]})
+    blank = _by_section(clauses, "A.t1r1")
+    assert "Row label: (blank) | Values: 5,00,000" in blank.text
+    assert "Columns: Plan | Sum Insured" in blank.text
+    assert blank.heading == "Domiciliary Hospitalisation Limits > (blank)"
+
+
+def test_list_grid_gives_one_list_item_per_cell_under_its_governing_clause() -> None:
+    table = WordingTable(
+        page=2,
+        bbox=(0, 0, 10, 10),
+        rows=[["Adenoidectomy, tonsillectomy", "Tympanoplasty", "Hernia"], ["Hydrocele/Rectocele", "Joint replacement surgeries", ""]],
+        heading="Surgical Procedures",
+    )
+    pages = _pages("A. Specified Waiting Period\nText of the period.", "Continued on this page.")
+    clauses = segment_document(POLICY, "wording", pages, SegmentRules(), {2: [table]})
+    items = [c for c in clauses if c.clause_type == "list_item"]
+    assert [c.section_no for c in items] == [f"A.t1i{n}" for n in range(1, 6)]
+    joint = next(c for c in items if c.heading == "Joint replacement surgeries")
+    assert joint.text.startswith("Specified Waiting Period: ")
+    assert joint.text.endswith("Joint replacement surgeries")
+    assert not any(c.clause_type == "table_row" for c in clauses)

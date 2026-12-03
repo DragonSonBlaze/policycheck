@@ -20,6 +20,67 @@ retrieval:
 chunk:
   max_tokens: 400
 
+# V2 sparse index: BM25 per policy over clauses (index/bm25.py). Setup b fuses it with dense by RRF.
+sparse:
+  k1: 1.5
+  b: 0.75
+
+fusion:
+  rrf_k: 60
+
+# P1 setup c: each facet's fused pool (pool_k) is reranked by a cross-encoder; cached under .cache/rerank/.
+rerank: {model: BAAI/bge-reranker-base, pool_k: 30, max_length: 512, batch_size: 16}
+
+# E3 setup d: dependency-closed expansion over the clause graph (docs/LINKING.md, Retrieval).
+# Ablations: use_in_edges: false, or narrow types_enabled (e.g. [REFERS_TO] for "c + REFERS_TO").
+expansion:
+  base_setup: c  # setup d starts from "a" (dense), "b" (dense + BM25 via RRF) or "c" (b + cross-encoder rerank)
+  max_clauses: 8
+  max_tokens: 3000
+  must_include_max: 3
+  weak_types: [REFERS_TO, LIMITED_BY_TABLE, USES_DEFINITION]
+  weak_min_rel: 0.2
+  part_of_in_cap: 2  # P2: PART_OF in-edges (list items) into each primary clause, by relevance
+  second_hop_types: [OVERRIDES, EXCEPTION_OF]
+  # Per-type caps inside the budget (0 = off). OVERRIDES, EXCEPTION_OF and SUBJECT_TO are uncapped.
+  type_caps:
+    USES_DEFINITION: 3
+    PARENT_CONTEXT: 1
+    HAS_NOTE: 2
+    LIMITED_BY_TABLE: 3
+    REFERS_TO: 3
+    SUMMARISED_BY: 0
+    PART_OF: 2
+  use_in_edges: true
+  types_enabled: [OVERRIDES, EXCEPTION_OF, SUBJECT_TO, USES_DEFINITION, HAS_NOTE, PARENT_CONTEXT, LIMITED_BY_TABLE, REFERS_TO, SUMMARISED_BY, PART_OF]
+  weights:
+    OVERRIDES: 1.0
+    EXCEPTION_OF: 1.0
+    SUBJECT_TO: 0.9
+    USES_DEFINITION: 0.8
+    HAS_NOTE: 0.7
+    REFERS_TO: 0.6
+    LIMITED_BY_TABLE: 0.6
+    PARENT_CONTEXT: 0.4
+    SUMMARISED_BY: 0.2
+    PART_OF: 0.9
+
+# P2 answer trust. reasoning: false = ablation without the structured reasoning field. tau: gate1 threshold on the
+# best primary reranker score (tuned on dev later; 0.30 is a starting value, not a tuned one).
+answer:
+  reasoning: true
+  tau: 0.30
+
+# P3 evaluation (eval/stats.py, eval/gap.py, baselines/). gap_go_threshold is a placeholder decision threshold.
+eval:
+  bootstrap_resamples: 1000
+  bootstrap_seed: 1
+  gap_go_threshold: 0.5
+  repeats: 3
+  tm_cap_k: 40  # the merged list has pool_k (30) items, so the effective cap is min(tm_cap_k, pool_k)
+  lc_warn_tokens: 150000
+  agent_max_tool_calls: 8
+
 paths:
   raw: data/raw
   processed: data/processed

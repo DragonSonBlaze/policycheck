@@ -45,8 +45,10 @@ Table `clause_edge` (Postgres, rebuilt with the index; loaded into an in-memory 
 | `SUBJECT_TO` | src only holds under conditions in dst | "subject to X", "provided that … X" | a benefit SUBJECT_TO a sub-limit table |
 | `USES_DEFINITION` | src uses a term defined in dst | the term index (R4), with ubiquitous terms damped | a waiting-period clause → Pre-Existing Disease |
 | `REFERS_TO` | a plain explicit reference | R1/R2/R3 refs without a cue | "as per Section 4.2" |
-| `HAS_NOTE` | parent/sibling notes and conditions that govern src | section structure: a sibling or parent text block headed Note/Notes/Conditions, or the parent container's own text | HDFC B.1.1 → the B.1 note on proportionate deduction |
+| `HAS_NOTE` | true notes that govern src | a sibling or parent block headed Note/Notes/Special Conditions/Proportionate Deduction, or exactly "Conditions" (never "Condition Precedent") | HDFC B.1.1 → the B.1 note on proportionate deduction |
+| `PARENT_CONTEXT` | the parent section's own body text | section_path parent with ≥80 chars of body | "Critical Illness" → "E. Health Events" intro |
 | `LIMITED_BY_TABLE` | src's amounts or limits live in a table | "as specified in the Schedule/Annexure/Table", "per the table below" | a benefit → its plan-variant table rows |
+| `PART_OF` | a list item belongs to its governing rule (added 2026-12-02) | list grids split into one `list_item` clause per cell | "Joint replacement surgeries" → Excl02 (24-month specified-disease waiting period) |
 | `SUMMARISED_BY` | CIS row ↔ wording clause | resolved CIS refs (94%) | CIS row "PED 36 months" → Excl01 |
 
 **Inline exceptions** (the cue and the exception in the same clause: "time limit shall not apply in respect of Day Care Treatment") need no edge. They set `clause.has_inline_exception = true`, which the verdict prompt is told to read closely.
@@ -67,7 +69,7 @@ candidates = neighbours of P along out-edges (1 hop)
 also add IN-edges of type OVERRIDES / EXCEPTION_OF pointing INTO P   ← "who switches my rule off?"
 for each candidate e:
     w_type  = {OVERRIDES 1.0, EXCEPTION_OF 1.0, SUBJECT_TO 0.9, USES_DEFINITION 0.8,
-               HAS_NOTE 0.7, REFERS_TO 0.6, LIMITED_BY_TABLE 0.6, SUMMARISED_BY 0.2}
+               HAS_NOTE 0.7, REFERS_TO 0.6, LIMITED_BY_TABLE 0.6, PARENT_CONTEXT 0.4, SUMMARISED_BY 0.2}
     damp    = 1 / log2(2 + in_degree(e))            # generic hubs sink
     rel     = reranker(query_facet, e) in [0,1]    # V2 reranker; 0.5 if no reranker yet
     score   = w_type * damp * (0.5 + 0.5 * rel)
@@ -75,6 +77,13 @@ must-include: every OVERRIDES / EXCEPTION_OF neighbour of P (reserved slots, up 
 fill the rest of the budget (default 8 clauses or 3,000 tokens) by score
 drop LIMITED_BY_TABLE / REFERS_TO candidates with rel < 0.2   (keeps precision)
 ```
+
+**Refinements after the first demo (2026-11-30).** The first run filled 6 of 8 slots with generic definitions reached through definition-of-a-definition chains. Fixes:
+- **Hop 2 only along OVERRIDES/EXCEPTION_OF.** Never expand from a definition through USES_DEFINITION.
+- **Per-type caps** inside the budget: USES_DEFINITION 3, PARENT_CONTEXT 1, HAS_NOTE 2, LIMITED_BY_TABLE 3, REFERS_TO 3, SUMMARISED_BY off; exception types uncapped.
+- **`rel` is min-max normalised** over the candidate set, because raw bge cosines cluster at 0.65–0.8. The rel < 0.2 drop also applies to definitions.
+- **Shared-dependency bonus:** a definition used by two or more primary clauses gets ×1.3.
+- **Unused budget stays empty.** Filling it isn't a goal; precision is.
 
 The key detail is the **in-edge lookup**: the clause that cancels an exclusion usually points *at* the exclusion, not the other way round. So retrieving the exclusion must also pull in the clauses that override it.
 

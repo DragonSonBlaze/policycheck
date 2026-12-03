@@ -23,11 +23,13 @@ from policycheck.index.db import TABLES, apply_schema, connect, count_rows
 from policycheck.index.embed import embed_passages, get_model
 from policycheck.ingest.chunk import Chunk
 from policycheck.ingest.fetch import ManifestRow, load_manifest
+from policycheck.ingest.link import Edge
 from policycheck.ingest.refs import TermEntry, Unresolved
 from policycheck.ingest.segment import Clause
 
 OK_STATUS_PREFIX = "ok"
 CHUNKS_FILE = "chunks.jsonl"
+EDGES_FILE = "edges.jsonl"
 
 
 @dataclass
@@ -49,6 +51,7 @@ class CorpusRows:
     chunks: list[Chunk] = field(default_factory=list)
     terms: list[TermEntry] = field(default_factory=list)
     unresolved: list[Unresolved] = field(default_factory=list)
+    edges: list[Edge] = field(default_factory=list)
 
 
 def select_policies(rows: Iterable[ManifestRow]) -> list[PolicyRow]:
@@ -111,6 +114,7 @@ def read_corpus(settings: Settings) -> CorpusRows:
         chunks=_read_jsonl(processed / CHUNKS_FILE, Chunk),
         terms=_read_terms(processed / "term_index.jsonl"),
         unresolved=_read_unresolved(processed / "unresolved_refs.csv"),
+        edges=_read_jsonl(processed / EDGES_FILE, Edge),
     )
 
 
@@ -125,8 +129,8 @@ def _insert_policies(cur: psycopg.Cursor[Any], rows: list[PolicyRow]) -> None:
 def _insert_clauses(cur: psycopg.Cursor[Any], clauses: list[Clause]) -> None:
     cur.executemany(
         "insert into clause (clause_id, policy_id, doc_type, section_no, section_path, heading, text, "
-        "page_start, page_end, clause_type, defines_term, refs_raw, refs_out) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "page_start, page_end, clause_type, defines_term, refs_raw, refs_out, has_inline_exception) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [
             (
                 c.clause_id,
@@ -142,6 +146,7 @@ def _insert_clauses(cur: psycopg.Cursor[Any], clauses: list[Clause]) -> None:
                 c.defines_term,
                 Jsonb([r.model_dump() for r in c.refs_raw]),
                 list(c.refs_out),
+                c.has_inline_exception,
             )
             for c in clauses
         ],
@@ -167,6 +172,13 @@ def _insert_terms(cur: psycopg.Cursor[Any], terms: list[TermEntry]) -> None:
     )
 
 
+def _insert_edges(cur: psycopg.Cursor[Any], edges: list[Edge]) -> None:
+    cur.executemany(
+        "insert into clause_edge (src, dst, type, evidence, method, confidence) values (%s, %s, %s, %s, %s, %s)",
+        [(e.src, e.dst, e.type, e.evidence, e.method, e.confidence) for e in edges],
+    )
+
+
 def _insert_unresolved(cur: psycopg.Cursor[Any], rows: list[Unresolved]) -> None:
     cur.executemany(
         "insert into unresolved_ref (clause_id, policy_id, doc_type, ref_type, raw, reason) "
@@ -187,6 +199,7 @@ def load_corpus(conn: psycopg.Connection, rows: CorpusRows, vectors: np.ndarray)
         _insert_chunks(cur, rows.chunks, vectors)
         _insert_terms(cur, rows.terms)
         _insert_unresolved(cur, rows.unresolved)
+        _insert_edges(cur, rows.edges)
 
 
 def expected_counts(rows: CorpusRows) -> dict[str, int]:
@@ -197,6 +210,7 @@ def expected_counts(rows: CorpusRows) -> dict[str, int]:
         "chunk": len(rows.chunks),
         "term_index": len(rows.terms),
         "unresolved_ref": len(rows.unresolved),
+        "clause_edge": len(rows.edges),
     }
 
 

@@ -17,7 +17,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from policycheck.ingest.clean import PageRecord, c1_normalize_unicode
-from policycheck.ingest.tables import WordingTable
+from policycheck.ingest.tables import WordingTable, is_list_grid, is_numeric_cell
 from policycheck.ingest.markers import (
     EXCLUSION_CODE_RE,
     LABELLED_CLAUSE_RE,
@@ -53,6 +53,7 @@ ClauseType = Literal[
     "claims_process",
     "cis_row",
     "table_row",
+    "list_item",
     "other",
 ]
 
@@ -87,6 +88,8 @@ class Clause(BaseModel):
     defines_term: str | None = None
     refs_raw: list[RawRef] = Field(default_factory=list)
     refs_out: list[str] = Field(default_factory=list)
+    # E1: a sentence in this clause carries an exception/override cue but no resolved reference (set by ingest link).
+    has_inline_exception: bool = False
 
 
 class ExtraMarker(BaseModel):
@@ -166,7 +169,7 @@ class _Draft:
     heading: str
     rest: str
     ancestors: tuple[_Frame, ...]
-    origin: Literal["front", "container", "leaf", "excl", "simpler", "table_row", "cis_row"]
+    origin: Literal["front", "container", "leaf", "excl", "simpler", "table_row", "cis_row", "list_item"]
     lines: list[_Line] = field(default_factory=list)
     has_body: bool = False
     forced_other: bool = False
@@ -500,6 +503,8 @@ def _classify(draft: _Draft, context: str) -> tuple[ClauseType, str | None]:
     > claims_process > benefit > condition > other) and defined term."""
     if draft.origin == "table_row":
         return "table_row", None
+    if draft.origin == "list_item":
+        return "list_item", None
     if draft.origin == "cis_row":
         return "cis_row", None
     if draft.forced_other or draft.origin == "simpler":
@@ -594,7 +599,7 @@ def _split_oversize(
     Only used for prose with no marker for a long stretch (e.g. a wording preamble); the parts keep
     their own page range. Table and CIS rows are never split.
     """
-    if draft.origin in ("table_row", "cis_row"):
+    if draft.origin in ("table_row", "cis_row", "list_item"):
         return [draft]
     if count_tokens("\n".join(ln.text for ln in draft.lines)) <= MAX_TOKENS:
         return [draft]
@@ -696,6 +701,9 @@ def _table_drafts(
             body = rows[1:] if has_header else rows
             under = " > ".join(x for x in [table.heading, title] if x)
             path = " > ".join([f.section_no for f in frames] + [table.heading[:80]]) if table.heading else None
+            if is_list_grid(rows):
+                drafts.extend(_list_item_drafts(rows, parent, table_no, frames, path, page, page in other_pages))
+                continue
             for r_idx, cells in enumerate(body, start=1):
                 values = [c for c in cells if c]
                 if not values:
@@ -703,11 +711,17 @@ def _table_drafts(
                 lines = [f"Under: {under}"] if under else []
                 if has_header:
                     lines.append(f"Columns: {' | '.join(header)}")
-                lines.append(f"Row: {' | '.join(values)}")
+                if all(is_numeric_cell(v) for v in values):
+                    # A row of numbers only: name its row label (first cell, or blank) and the table it belongs to.
+                    lines.append(f"Row label: {cells[0] or '(blank)'} | Values: {' | '.join(values)}")
+                    heading = " > ".join(x for x in [table.heading, cells[0] or "(blank)"] if x)
+                else:
+                    lines.append(f"Row: {' | '.join(values)}")
+                    heading = values[0]
                 drafts.append(
                     _Draft(
                         section_no=f"{parent}.t{table_no}r{r_idx}",
-                        heading=values[0][:HEADING_MAX_CHARS],
+                        heading=heading[:HEADING_MAX_CHARS],
                         rest="",
                         ancestors=frames,
                         origin="table_row",
@@ -716,6 +730,58 @@ def _table_drafts(
                         forced_other=page in other_pages,
                     )
                 )
+    return drafts
+
+
+def _list_item_drafts(
+    rows: list[list[str]],
+    parent: str,
+    table_no: int,
+    frames: Sequence[_Frame],
+    path: str | None,
+    page: int,
+    forced_other: bool,
+) -> list[_Draft]:
+    """R4: a list printed as a grid gives one list_item clause per non-empty cell, numbered across the table.
+    Its text is completed later by _attach_list_governing."""
+    drafts: list[_Draft] = []
+    n = 0
+    for cells in rows:
+        for cell in cells:
+            if not cell:
+                continue
+            n += 1
+            drafts.append(
+                _Draft(
+                    section_no=f"{parent}.t{table_no}i{n}",
+                    heading=cell[:HEADING_MAX_CHARS],
+                    rest="",
+                    ancestors=tuple(frames),
+                    origin="list_item",
+                    lines=[_Line(cell, page, page)],
+                    path_override=path,
+                    forced_other=forced_other,
+                )
+            )
+    return drafts
+
+
+def _attach_list_governing(drafts: list[_Draft]) -> list[_Draft]:
+    """R4: a list item reads "<governing heading>: <cell>". The governing heading is the nearest preceding prose
+    clause in document order (never a grid cell); with none, the table's own heading."""
+    governing: _Draft | None = None
+    for draft in drafts:
+        if draft.origin == "list_item":
+            cell = draft.lines[0].text
+            if governing is not None:
+                head = governing.display_heading if governing.display_heading is not None else governing.heading
+            else:
+                head = (draft.path_override or "").split(" > ")[-1]
+            text = f"{head.strip()}: {cell}" if head.strip() else cell
+            draft.lines = [_Line(text, draft.lines[0].page_start, draft.lines[0].page_end)]
+            continue
+        if draft.origin not in ("table_row", "cis_row"):
+            governing = draft
     return drafts
 
 
@@ -789,6 +855,7 @@ def segment_document(
     drafts = _merge_list_entries(drafts)
     if count_tokens is not None:
         drafts = [part for d in drafts for part in _split_oversize(d, count_tokens)]
+    drafts = _attach_list_governing(drafts)
     clauses = [_to_clause(d, policy_id, doc_type) for d in drafts]
     return assign_unique_ids(clauses)
 

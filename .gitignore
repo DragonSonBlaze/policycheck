@@ -9,3 +9,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 results/llm_usage.jsonl
+web/node_modules/
+web/dist/
+.cache/answers/
