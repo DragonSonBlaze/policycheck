@@ -40,6 +40,10 @@ Decided: PolicyCheck caches at every layer where the answer is deterministic for
 - **Conformal abstention** (abstention thresholds with coverage guarantees).
 
 ## Product
+- **Use it without an API key ("bring your own Claude").** Today every LLM step (facets, verdict, judge, link-llm) calls the Anthropic API through `llm/client.py`. Two ways to drop that requirement:
+  1. **MCP server mode (preferred).** Expose PolicyCheck's deterministic parts as MCP tools: `list_policies`, `search_clauses` (hybrid + rerank), `expand_dependencies` (the clause graph), `get_clause`, `compute_cost` (cost math), `verify_quote`. A user's own Claude (Claude Desktop or Claude Code, on their existing plan) does the reasoning and calls the tools. Indexing, retrieval, the graph and cost math stay local and free. Only the reasoning moves to the user's Claude. A `policycheck-mcp` entry point, plus a prompt/skill file that tells Claude the claim-check procedure (facts → facets → search → expand → check overrides → cost → cite).
+  2. **Local model provider.** A provider interface in `llm/client.py` (`anthropic` | `ollama`) with the same structured-output contract (JSON schema + validation + retry), so the pipeline runs fully offline on an open model.
+  - *Measure:* run both against the API setup on the same benchmark (verdict accuracy, citation precision, exception recall) and publish the gap. Tool-driven reasoning may differ from the fixed pipeline.
 - More insurers and policies, with automatic detection when an insurer publishes a new version.
 - A shareable result page ("why my claim may be rejected") with citations.
 - Ask-across-policies mode for buyers ("which of these covers cataract in year 1?").
