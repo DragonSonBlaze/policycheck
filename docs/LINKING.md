@@ -48,6 +48,7 @@ Table `clause_edge` (Postgres, rebuilt with the index; loaded into an in-memory 
 | `HAS_NOTE` | true notes that govern src | a sibling or parent block headed Note/Notes/Special Conditions/Proportionate Deduction, or exactly "Conditions" (never "Condition Precedent") | HDFC B.1.1 → the B.1 note on proportionate deduction |
 | `PARENT_CONTEXT` | the parent section's own body text | section_path parent with ≥80 chars of body | "Critical Illness" → "E. Health Events" intro |
 | `LIMITED_BY_TABLE` | src's amounts or limits live in a table | "as specified in the Schedule/Annexure/Table", "per the table below" | a benefit → its plan-variant table rows |
+| `PART_OF` | a list item belongs to its governing rule (added 2026-12-02) | list grids split into one `list_item` clause per cell | "Joint replacement surgeries" → Excl02 (24-month specified-disease waiting period) |
 | `SUMMARISED_BY` | CIS row ↔ wording clause | resolved CIS refs (94%) | CIS row "PED 36 months" → Excl01 |
 
 **Inline exceptions** (the cue and the exception in the same clause: "time limit shall not apply in respect of Day Care Treatment") need no edge. They set `clause.has_inline_exception = true`, which the verdict prompt is told to read closely.

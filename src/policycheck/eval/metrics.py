@@ -16,9 +16,13 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from policycheck.config import Settings
+from policycheck.eval.gap import GapSummary, gap_summary
+from policycheck.eval.stats import metric_intervals
 from policycheck.eval.trace import CaseTrace
 from policycheck.answer.abstain import ABSTAIN
 from policycheck.llm.client import CallMeta, estimate_cost
+
+LONG_CONTEXT_SETUP = "lc"  # no ranking: recall@k is not defined for it (the whole policy is in context)
 
 VERDICTS: tuple[str, ...] = ("covered", "not_covered", "partly_covered", "insufficient_information")
 NO_VERDICT = "none"
@@ -288,6 +292,10 @@ class Metrics(BaseModel):
     n_payable_cases: int = 0
     # Confidence level -> {n, correct, accuracy}: accuracy is the exact verdict match within each level.
     calibration: dict[str, dict[str, float | int | None]] = Field(default_factory=dict)
+    # P3. ci: metric -> [point, lo, hi], a seeded bootstrap 95% interval over cases (stats.CI_METRICS).
+    # gap: the Phase-0 gap of the run (gap.py). Both are computed from the traces alone.
+    ci: dict[str, list[float]] = Field(default_factory=dict)
+    gap: GapSummary | None = None
 
 
 def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
@@ -298,9 +306,10 @@ def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
     # P2: the unsupported-answer rate counts verified quotes only (a failed or partial quote does not support).
     verified = trace.verified_clause_ids()
     flags = unsupported_flags(trace.gold.gold_verdict, verdict, verified, gold, acceptable)
-    row: dict[str, Any] = {f"recall@{k}": recall_at_k(gold, trace.merged_clause_ids, k) for k in KS}
-    row["hit@5"] = hit_at_k(gold, trace.merged_clause_ids, 5)
-    row["fused_pool"] = pool_recall(gold, trace.fused_pool_clause_ids)
+    ranked = trace.setup != LONG_CONTEXT_SETUP
+    row: dict[str, Any] = {f"recall@{k}": recall_at_k(gold, trace.merged_clause_ids, k) if ranked else None for k in KS}
+    row["hit@5"] = hit_at_k(gold, trace.merged_clause_ids, 5) if ranked else None
+    row["fused_pool"] = pool_recall(gold, trace.fused_pool_clause_ids) if ranked else None
     row["has_verdict"] = verdict is not None
     row["verdict_pair"] = (trace.gold.gold_verdict, verdict)
     row["citation_precision"] = (
@@ -338,6 +347,16 @@ def _case_metrics(trace: CaseTrace) -> dict[str, Any]:
     row["confidence"] = trace.confidence.level if trace.confidence is not None and verdict is not None else None
     row["correct"] = None if verdict is None else verdict == trace.gold.gold_verdict
     return row
+
+
+def labelled_ok(traces: Sequence[CaseTrace]) -> list[CaseTrace]:
+    """The traces every metric is computed over: status ok and a gold verdict (drafts and errors are left out)."""
+    return [t for t in traces if t.status == "ok" and t.gold.gold_verdict is not None]
+
+
+def case_rows(traces: Sequence[CaseTrace]) -> list[tuple[CaseTrace, dict[str, Any]]]:
+    """Each labelled ok trace with its per-case metric row (the rules of _case_metrics), in trace order."""
+    return [(t, _case_metrics(t)) for t in labelled_ok(traces)]
 
 
 def _summarize(traces: Sequence[CaseTrace], settings: Settings) -> dict[str, Any]:
@@ -433,7 +452,7 @@ def _via_totals(per_case: Sequence[dict[str, tuple[int, int]]]) -> dict[str, dic
 def compute_metrics(traces: Sequence[CaseTrace], settings: Settings) -> Metrics:
     """Metrics for one run. Only labelled cases that ran without error count (drafts have no gold, so they are
     left out); per-category rows use the same rules."""
-    ok = [t for t in traces if t.status == "ok" and t.gold.gold_verdict is not None]
+    ok = labelled_ok(traces)
     summary = _summarize(ok, settings)
     per_category: dict[str, dict[str, Any]] = {}
     for category in sorted({t.category for t in ok}):
@@ -449,6 +468,8 @@ def compute_metrics(traces: Sequence[CaseTrace], settings: Settings) -> Metrics:
     return Metrics(
         n_errors=sum(1 for t in traces if t.status == "error"),
         per_category=per_category,
+        ci=metric_intervals(ok, resamples=settings.eval.bootstrap_resamples, seed=settings.eval.bootstrap_seed),
+        gap=gap_summary(ok, settings.eval.gap_go_threshold),
         **summary,
     )
 

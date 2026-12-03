@@ -4,15 +4,17 @@
 
 Claims get rejected over clauses people never read: waiting periods, room-rent sub-limits, co-pay, pre-existing disease definitions. Policy wordings run 30–100 pages and refer to each other ("as defined in 3.22", "subject to Section 4.2"). PolicyCheck parses them into clauses, links those cross-references, and evaluates every retrieval choice against hand-labelled claim cases.
 
-## Status: V1 (data + dense-retrieval MVP)
+## Status (2026-12-03): pipeline built, not yet measured
 
-| Built | Next (see [docs/ROADMAP.md](docs/ROADMAP.md)) |
+| Built | Still to do |
 |---|---|
-| Corpus of 6 insurers' policy wordings + CIS, pinned by SHA-256 ([data/manifest.csv](data/manifest.csv)) | V2: BM25 + RRF hybrid search, cross-encoder reranker, k-sweep |
-| Cleaning: positional header/footer removal, two-column reading order, hyphenation | V3: cross-reference expansion, citation verification, cost math, abstention, long-context baseline, LLM judge |
-| Clause segmentation (≈3k clauses incl. table rows), cross-reference + defined-term resolution | V4: FastAPI + streaming UI, policy comparison |
-| pgvector index (bge-base, exact search), LLM facet extraction, round-robin facet merge | |
-| Verdict with citations (`policycheck ask`), evaluation harness with rank logs | |
+| Corpus of 6 insurers' wordings + CIS, pinned by SHA-256 ([data/manifest.csv](data/manifest.csv)) | Label the dev/test cases (0 labelled so far) |
+| Cleaning (positional header/footer removal, two-column order), clause segmentation incl. tables and per-cell list items | First live runs (no LLM call has been made yet) |
+| **Dual index:** bge-base dense in pgvector (exact) + own BM25 per policy, fused with RRF; cross-encoder reranker | Hand-check edge precision (`policycheck edges sample`) |
+| **Clause dependency graph** (overrides, exceptions, definitions, notes, tables, list PART_OF links) and dependency-closed retrieval ([docs/LINKING.md](docs/LINKING.md)) | Tune abstention τ and the expansion budget on dev |
+| LLM facet extraction, structured reasoning, verdict with verified quotes, deterministic cost math, abstention gates, confidence levels | Learned edge weights (gated behind the Phase-0 gap measurement) |
+| Evaluation: rank logs, Phase-0 gap metrics, token-matched / long-context / agentic baselines, LLM judge + kappa, bootstrap CIs, k-sweep | Document enrichment (questions per chunk, medical-term normalisation) |
+| FastAPI with streamed stages + React UI + policy comparison | |
 
 No accuracy numbers are published yet. They'll appear only once they come from a labelled run.
 
@@ -29,6 +31,22 @@ export ANTHROPIC_API_KEY=...              # needed for setup "a" and verdicts
 uv run policycheck ask --policy hdfc-optima-secure --setup a "Father, 62, knee replacement 18 months after buying the policy, private room at 7000/day, sum insured 5 lakh"
 uv run pytest -q
 ```
+
+## Run the app
+
+Backend (FastAPI, from the repo root, with Postgres running):
+
+```bash
+uv run uvicorn policycheck.api.app:app --reload --port 8000
+```
+
+Frontend (Vite, in a second terminal; `/api` is proxied to port 8000):
+
+```bash
+cd web && npm install && npm run dev      # open http://localhost:5173
+```
+
+Without `ANTHROPIC_API_KEY` the retrieval stages still stream, then the verdict stage reports that the LLM is not configured.
 
 ## Design docs
 - [Architecture](docs/ARCHITECTURE.md)

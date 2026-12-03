@@ -167,6 +167,19 @@ class FusionConfig(BaseModel):
     rrf_k: int = 60
 
 
+class EvalConfig(BaseModel):
+    """P3 evaluation settings: bootstrap CIs, repeats, baseline budgets and the Phase-0 go/no-go threshold."""
+
+    bootstrap_resamples: int = 1000
+    bootstrap_seed: int = 1
+    # Placeholder decision threshold: GO when at least this share of missed clauses is one hop from a primary clause.
+    gap_go_threshold: float = 0.5
+    repeats: int = 3
+    tm_cap_k: int = 40
+    lc_warn_tokens: int = 150000
+    agent_max_tool_calls: int = 8
+
+
 class PathsConfig(BaseModel):
     """Workspace-relative or absolute paths."""
 
@@ -192,6 +205,7 @@ class Settings(BaseModel):
     sparse: SparseConfig = Field(default_factory=SparseConfig)
     fusion: FusionConfig = Field(default_factory=FusionConfig)
     rerank: RerankConfig = Field(default_factory=RerankConfig)
+    eval: EvalConfig = Field(default_factory=EvalConfig)
     database_url: str = DEFAULT_DATABASE_URL
     anthropic_api_key: str | None = Field(default=None, repr=False)
     no_cache: bool = False

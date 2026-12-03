@@ -61,7 +61,7 @@ clause(clause_id PK,            -- "{policy_id}:{doc_type}:{section_no}", e.g. "
        section_no, section_path,-- "C > C.2 > C.2.1"
        heading, text,           -- cleaned text, the ONLY text the LLM ever reads
        page_start, page_end,
-       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|table_row|other
+       clause_type,             -- definition|benefit|exclusion|waiting_period|sublimit|copay|condition|claims_process|cis_row|table_row|list_item|other
        defines_term NULL,       -- e.g. "Pre-Existing Disease"
        refs_raw  JSONB,         -- reference strings as found
        refs_out  TEXT[])        -- resolved clause_ids
@@ -80,9 +80,11 @@ Retrieval returns chunks. Everything downstream, including the metrics, is at **
 | a0 [built] | raw scenario as one dense query (shows what the facet step is worth) |
 | a [built] | facets + dense |
 | b [built] | a + BM25 per policy, fused with RRF (k=60) |
-| c [not built] | b + cross-encoder reranker (pool 30 → 5 per facet) |
-| d [expansion built on a/b; abstention not built] | c + cross-ref expansion + abstention gates |
-| LC [not built] | no retrieval: the whole policy wording in the prompt, same verdict prompt |
+| c [built] | b + cross-encoder reranker (pool 30 → 5 per facet) |
+| d [built; base c] | c + cross-ref expansion + abstention gates |
+| LC [built] | no retrieval: the whole policy wording in the prompt, same verdict prompt |
+| tm [built] | token-matched: setup c with final_k raised until it uses as many tokens as d |
+| agent [built] | agentic: c's clauses + get_clause / search_clauses tools, max 8 calls |
 
 The facet step, verdict prompt, models and final k are identical across rows, so each comparison isolates one change.
 

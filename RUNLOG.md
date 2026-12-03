@@ -951,3 +951,36 @@ SKIPPED/DEVIATIONS:
 - No live LLM call (no API key). The reasoning on/off ablation, the verdict quality and the confidence calibration are not measured.
 - tests/test_eval_runner.py's a0 integration test (real bge) is now deselected by default (the `model` marker), so the default run no longer loads the embedding model.
 QUESTIONS: none
+
+## STEP P4: product API and web app (2026-12-03)
+- DONE: src/policycheck/api/{app.py, ask.py, answer_cache.py, __init__.py}; FastAPI routes GET /api/policies, GET /api/clause/{id}, POST /api/ask (SSE: facts, clauses, expansions, reasoning, verdict, cost, done; error {stage, message}), POST /api/compare.
+- DONE: facts-keyed exact answer cache (.cache/answers/), key = sha256 of facts, policy, setup, prompt versions, config hash, clause-table version (count + max-id hash). Scenario text is not in the key (semantic cache banned; comment in answer_cache.py).
+- DONE: web/ (Vite + React + TS): Check a claim view (policy, setup, scenario, examples, staged progress, verdict card, findings with quote marks and clause drawer, clauses, dependency expansions, reasoning, cost table, facts) and Compare policies view. Plain CSS, light/dark, checked at 375 px.
+- DONE: deps fastapi, uvicorn (runtime), httpx (dev). .gitignore: web/node_modules/, web/dist/, .cache/answers/. README: "Run the app" section.
+- CHECKS: tests/test_api.py 14 passed (run alone). Real run: /api/policies lists 6; POST /api/ask hdfc-optima-secure, setup d, facets from data/cases/demo_facets_knee.json streamed facts, clauses (5), expansions (3 + 4 inline notes), then error {stage: verdict, message: "LLM not configured: set ANTHROPIC_API_KEY"}. npm run build: tsc -b && vite build succeeded.
+- DEVIATIONS: the facets are not in the cache key (the spec lists facts only), so two scenarios with identical facts but different facet queries share a cached answer; the replay shows the facets stored with the first answer. Verdict/cost/reasoning events are emitted together after the single answer_claim call, not during it. Without ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) the API never calls the SDK; the SDK's profile login is not detected.
+- NOTE: full suite on this run gave 8 failures in tests/test_eval_metrics.py, test_eval_p2_metrics.py and test_eval_report.py. They come from the other agent's in-progress edits to eval/ (metrics/report), not from P4 files. Not edited.
+QUESTIONS: none
+
+## STEP P3: evaluation (gap metrics, baselines, judge, statistics, repeats, table) (2026-12-03)
+- DONE: src/policycheck/eval/gap.py: Phase-0 gap (N = gold + dependencies; R = final context; G = one-hop graph neighbours of the primaries, out-edges plus in-edges of OVERRIDES, EXCEPTION_OF, PART_OF). Missed, recoverable, noise, taxonomy by clause_type and by reachability, and the go/no-go line in every summary.md. The trace carries primary_clause_ids, gap_neighbour_ids and clause_types, so a saved run is re-scored without the DB.
+- DONE: baselines/tokenmatch.py (tm: setup c, final_k raised until the bge-token count reaches setup d's context; target from --match-run or computed by running d; cap tm_cap_k), baselines/longcontext.py (lc: all wording clauses in clauses.jsonl order, one block with cache_control, 150k warning), baselines/agentic.py (agent: setup c primaries plus get_clause and search_clauses; manual loop; tool_choice auto; 8-call cap; one user message per turn of results), baselines/tokens.py.
+- DONE: llm/client.py: create_turn (tool turns through the gateway, logged, cached by request), list-valued user content for call_structured, bypass_cache_roles context manager (repeats bypass the verdict role only; facets stay cached).
+- DONE: eval/judge.py (role judge: claim split, per-claim faithfulness against the cited clauses only, sufficient_context; refuses a judge equal to the verdict model; judge.jsonl and the judge section of summary.md), eval/agreement.py (seeded judge_sample.csv with an empty human column; percent agreement and Cohen's kappa per judge type).
+- DONE: eval/stats.py (seeded percentile bootstrap, 1000 resamples; CIs on recall@5/10, verdict accuracy, citation P/R, unsupported rate, exception recall; paired difference with significance when the CI excludes 0), eval/repeats.py (mean ± sample sd), eval/table.py (results table; "no labelled cases").
+- DONE: runner accepts tm, lc, agent; CLI: eval --setup tm|lc|agent, --match-run, --repeats N, and the subcommands judge, judge-sample, agreement, table. compare prints paired differences against the first run. config.yaml: eval section.
+- CHECKS: uv run pytest -q -p no:warnings -> 552 passed, 4 deselected (baseline before P3: 479 passed). New tests: test_eval_gap, test_baseline_tokenmatch, test_baseline_longcontext, test_baseline_agentic (fake SDK), test_eval_judge, test_eval_agreement, test_eval_stats, test_eval_repeats, test_eval_table, test_eval_report_p3.
+- CHECKS: `policycheck eval --setup c --split dev --include-drafts --dry-run` -> 3 draft traces, status dry_run, no LLM, no summary. `policycheck eval table` with no runs -> "no labelled cases".
+- CHECKS: `policycheck eval --setup lc --split dev --include-drafts --retrieval-only` (real DB, no LLM): 3 traces ok; context 353 wording clauses of hdfc-optima-secure in clauses.jsonl order, 34119 bge tokens (under 150000, no warning).
+- NUMBERS: lc context 353 clauses, 34119 tokens (real command). Kappa example: 4 of 6 agree, kappa 0.333 (hand computed, test).
+- SKIPPED/DEVIATIONS:
+  - No live LLM call anywhere (no API key). tm, lc and agent verdicts, the judge and repeats are tested with mocks only; no live test marker was added.
+  - tm: the merged list holds pool_k (30) clauses, so the effective cap is min(40, 30). tm starts at final_k (5) and only raises it, as specified, so a case whose setup c context already has more tokens than setup d keeps k = 5 (overshoot, not lowered).
+  - lc: no retrieval and no facets call, so no facts and no cost math (the payable match counts as a miss, as for a0). Recall@k is not defined for lc (metrics return None). Document order comes from data/processed/clauses.jsonl (the DB has no ordinal column).
+  - agent: when gate 1 would abstain, no tool loop runs. In --retrieval-only runs agent behaves as c. The tool-loop turns are cached like other calls; repeats bypass them.
+  - repeats bypass is a process-level context manager, not a Settings field, because call_structured reads settings through load_settings().
+  - judge-sample --n is the total, split evenly between faithfulness and sufficient_context (not n per type). --runs takes a repeated flag or a comma list, not space-separated ids.
+  - gap go/no-go threshold (eval.gap_go_threshold = 0.5) is a placeholder, not a decided value.
+  - tests/test_eval_report.py: the expected recall@5 cell now carries its CI ("100.0% [100.0, 100.0]"), as the spec requires CIs on headline shares.
+  - Not touched: docs/, agent/, api/, web/, pyproject.toml, uv.lock, .gitignore, README.md, tests/test_review_s1_s3.py, tests/test_markers.py. (pyproject.toml and uv.lock show changes from the parallel agent, not from P3.)
+- QUESTIONS: none

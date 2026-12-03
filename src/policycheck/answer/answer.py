@@ -97,6 +97,7 @@ def answer_claim(
     facet_types: Sequence[str],
     settings: Settings,
     dependency_tags: bool = False,
+    prebuilt_user: str | list[dict] | None = None,
 ) -> AnswerResult:
     """The answer for one claim. rerank_scores: clause_id -> reranker score when the setup has one, else None.
     When gate 1 fires the verdict call is not made (meta is None)."""
@@ -118,7 +119,14 @@ def answer_claim(
             context_clause_ids=context_ids,
         )
 
-    run = run_verdict(scenario, facts, rows, dependency_tags=dependency_tags, reasoning=cfg.reasoning)
+    run = run_verdict(
+        scenario,
+        facts,
+        rows,
+        dependency_tags=dependency_tags,
+        reasoning=cfg.reasoning,
+        prebuilt_user=prebuilt_user,
+    )
     output = run.output
     checked = verify_findings(output.findings, texts)
     supporting = supporting_findings(checked)

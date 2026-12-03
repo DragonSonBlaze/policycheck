@@ -68,4 +68,4 @@ def test_compare_prints_one_column_per_run(tmp_path: Path, monkeypatch) -> None:
     table = compare_runs(["run-a", "run-b"], settings, results_root=tmp_path)
     assert table.splitlines()[0] == "| metric | run-a | run-b |"
     recall_line = next(line for line in table.splitlines() if line.startswith("| recall@5 "))
-    assert recall_line == "| recall@5 | 100.0% | 0.0% |"
+    assert recall_line == "| recall@5 | 100.0% [100.0, 100.0] | 0.0% [0.0, 0.0] |"  # headline shares carry a CI

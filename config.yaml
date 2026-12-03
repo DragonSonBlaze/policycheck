@@ -71,6 +71,16 @@ answer:
   reasoning: true
   tau: 0.30
 
+# P3 evaluation (eval/stats.py, eval/gap.py, baselines/). gap_go_threshold is a placeholder decision threshold.
+eval:
+  bootstrap_resamples: 1000
+  bootstrap_seed: 1
+  gap_go_threshold: 0.5
+  repeats: 3
+  tm_cap_k: 40  # the merged list has pool_k (30) items, so the effective cap is min(tm_cap_k, pool_k)
+  lc_warn_tokens: 150000
+  agent_max_tool_calls: 8
+
 paths:
   raw: data/raw
   processed: data/processed

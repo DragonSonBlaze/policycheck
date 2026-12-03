@@ -24,7 +24,10 @@ from policycheck.eval.labelhelper import (
     format_listing,
     query_tokens,
 )
-from policycheck.eval.runner import compare_runs, run_eval, run_sweep
+from policycheck.eval.agreement import SAMPLE_CSV, agreement_table, read_sample_csv, sample_items, write_sample_csv
+from policycheck.eval.judge import load_judge, run_judge
+from policycheck.eval.runner import TRACES_NAME, compare_runs, load_traces, run_eval, run_repeats, run_sweep
+from policycheck.eval.table import results_table
 from policycheck.index.db import connect
 from policycheck.index.tokenize import tokenize
 from policycheck.retrieve.pipeline import fused_candidates, load_facets_file, rerank_texts, retrieve
@@ -429,13 +432,17 @@ def index(
 
 class SetupChoice(str, Enum):
     """Retrieval setups: a0 and a (V1), b (V2: a plus BM25 fused by RRF), c (P1: b plus cross-encoder rerank),
-    d (E3: a, b or c, plus expansion; expansion.base_setup)."""
+    d (E3: a, b or c, plus expansion; expansion.base_setup). Baselines (P3): tm (c, token-matched), lc (whole policy),
+    agent (c plus a get_clause / search_clauses tool loop)."""
 
     a0 = "a0"
     a = "a"
     b = "b"
     c = "c"
     d = "d"
+    tm = "tm"
+    lc = "lc"
+    agent = "agent"
 
 
 @app.command()
@@ -517,6 +524,12 @@ def eval_run(
     include_drafts: bool = typer.Option(False, "--include-drafts", help="Also run draft cases (no gold)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Validate and list the cases; no retrieval, no LLM."),
     retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Skip the verdict (no verdict LLM call)."),
+    match_run: str | None = typer.Option(
+        None, "--match-run", help="tm only: run id whose setup d contexts set the token target per case."
+    ),
+    repeats: int = typer.Option(
+        1, "--repeats", min=1, help="Run the split N times with the verdict cache bypassed; reports mean ± sd."
+    ),
 ) -> None:
     """Run one setup on one split: traces.jsonl and summary.md under results/<run_id>/."""
     if ctx.invoked_subcommand is not None:
@@ -527,7 +540,32 @@ def eval_run(
     if split not in ("dev", "test"):
         typer.echo(f"ERROR: --split must be dev or test, got {split!r}", err=True)
         raise typer.Exit(code=2)
+    if match_run is not None and setup.value != "tm":
+        typer.echo("ERROR: --match-run applies to --setup tm only", err=True)
+        raise typer.Exit(code=2)
+    if repeats > 1 and dry_run:
+        typer.echo("ERROR: --repeats needs a real run (not --dry-run)", err=True)
+        raise typer.Exit(code=2)
     settings = load_settings()
+    if repeats > 1:
+        try:
+            group = run_repeats(
+                setup.value,
+                split,
+                repeats,
+                settings=settings,
+                match_run=match_run,
+                retrieval_only=retrieval_only,
+                limit=limit,
+                include_drafts=include_drafts,
+            )
+        except (CaseError, FileExistsError, ValueError) as exc:
+            typer.echo(f"ERROR: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        for run in group.runs:
+            typer.echo(f"run_id: {run.run_id}")
+        typer.echo(f"Wrote {group.group_dir / 'repeats.md'} (mean ± sd over {repeats} runs)")
+        return
     try:
         result = run_eval(
             setup.value,
@@ -537,6 +575,7 @@ def eval_run(
             dry_run=dry_run,
             retrieval_only=retrieval_only,
             settings=settings,
+            match_run=match_run,
         )
     except (CaseError, FileExistsError, ValueError) as exc:
         typer.echo(f"ERROR: {exc}", err=True)
@@ -582,6 +621,84 @@ def eval_sweep(
         recall = "n/a" if row["recall_at_k"] is None else f"{row['recall_at_k'] * 100:.1f}%"
         typer.echo(f"  k={row['k']}: recall@k {recall}, cases with a verdict {row['n_scored']}")
     typer.echo(f"Wrote {result.run_dir / 'k_sweep.csv'} and {result.run_dir / 'summary.md'}")
+
+
+def _run_dir(run: str) -> Path:
+    settings = load_settings()
+    path = settings.resolve_path(settings.paths.results) / run
+    if not (path / TRACES_NAME).is_file():
+        typer.echo(f"ERROR: no traces for run {run!r} under {path.parent}", err=True)
+        raise typer.Exit(code=1)
+    return path
+
+
+@eval_app.command("judge")
+def eval_judge(run: str = typer.Option(..., "--run", help="Run id under results/.")) -> None:
+    """LLM judge (models.judge): faithfulness and sufficient context. Writes judge.jsonl and the summary section."""
+    run_dir = _run_dir(run)
+    settings = load_settings()
+    conn = connect(settings.database_url)
+    register_vector(conn)
+    try:
+        cases = run_judge(
+            run_dir,
+            load_traces(run_dir),
+            settings,
+            lookup=lambda ids: {cid: row.text for cid, row in fetch_clauses(conn, list(ids)).items()},
+        )
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        conn.close()
+    typer.echo(f"Judged {len(cases)} case(s) with {settings.models.judge}")
+    typer.echo(f"Wrote {run_dir / 'judge.jsonl'} and the judge section of {run_dir / 'summary.md'}")
+
+
+@eval_app.command("judge-sample")
+def eval_judge_sample(
+    run: str = typer.Option(..., "--run", help="Run id with a judge.jsonl."),
+    n: int = typer.Option(30, "--n", min=1, help="Items to sample in total (split evenly between the judge types)."),
+    seed: int = typer.Option(1, "--seed", help="Sampling seed."),
+) -> None:
+    """Write results/<run_id>/judge_sample.csv for a person to label (the human column is left empty)."""
+    run_dir = _run_dir(run)
+    judge_file = run_dir / "judge.jsonl"
+    if not judge_file.is_file():
+        typer.echo(f"ERROR: no judge.jsonl in {run_dir}; run `policycheck eval judge --run {run}` first", err=True)
+        raise typer.Exit(code=1)
+    try:
+        items = sample_items(load_judge(run_dir), n, seed)
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    write_sample_csv(run_dir / SAMPLE_CSV, items)
+    typer.echo(f"Wrote {len(items)} item(s) to {run_dir / SAMPLE_CSV} (seed {seed}); fill the human column")
+
+
+@eval_app.command("agreement")
+def eval_agreement(run: str = typer.Option(..., "--run", help="Run id with a filled judge_sample.csv.")) -> None:
+    """Percent agreement and Cohen's kappa between the judge and the human labels, per judge type."""
+    run_dir = _run_dir(run)
+    sample = run_dir / SAMPLE_CSV
+    if not sample.is_file():
+        typer.echo(f"ERROR: no {SAMPLE_CSV} in {run_dir}; run `policycheck eval judge-sample --run {run}` first", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(agreement_table(read_sample_csv(sample)))
+
+
+@eval_app.command("table")
+def eval_table(
+    runs: list[str] | None = typer.Option(
+        None, "--runs", help="Run ids. Repeat the flag or separate ids with commas. Default: every run on disk."
+    ),
+) -> None:
+    """Markdown results table (recall, verdict accuracy with CI, citations, cost) from the runs on disk."""
+    settings = load_settings()
+    ids = None
+    if runs:
+        ids = [part.strip() for raw in runs for part in raw.split(",") if part.strip()]
+    typer.echo(results_table(ids, settings))
 
 
 @eval_app.command("compare")

@@ -101,6 +101,21 @@ class CaseTrace(BaseModel):
     cost: CostResult | None = None
     confidence: Confidence | None = None
     provenance: Provenance | None = None
+    # P3 Phase-0 gap: the primary clauses (the top final_k of the merged list, or the baseline's own primary set), the
+    # one-hop graph neighbours of those primaries, and the clause_type of every gold clause and gold dependency.
+    # gap_ready is False on traces written before P3 (their gap is not computed).
+    gap_ready: bool = False
+    primary_clause_ids: list[str] = Field(default_factory=list)
+    gap_neighbour_ids: list[str] = Field(default_factory=list)
+    clause_types: dict[str, str] = Field(default_factory=dict)
+    # P3 baselines. tm: the final_k chosen and the token target it had to reach (the setup d context's bge tokens).
+    # lc: the context size in tokens. agent: every tool call (name, input, result size) and the clauses it fetched.
+    context_tokens: int | None = None
+    tm_k: int | None = None
+    tm_target_tokens: int | None = None
+    agent_tool_calls: list[dict] = Field(default_factory=list)
+    agent_fetched_clause_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
     def cited_clause_ids(self) -> list[str]:
         """Clause ids the answer cites (supporting findings only: verified or partial quotes), unique, in order."""

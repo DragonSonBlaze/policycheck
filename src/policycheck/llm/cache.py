@@ -29,6 +29,12 @@ def cache_key(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def request_key(payload: dict[str, Any]) -> str:
+    """sha256 hex digest of an arbitrary JSON-serialisable request (used for tool-use turns, which have no schema)."""
+    canonical = json.dumps({"kind": "request", **payload}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def cache_file(root: Path, key: str) -> Path:
     """Path of the cache entry for a key: <root>/<first 2 chars>/<key>.json."""
     return root / key[:2] / f"{key}.json"

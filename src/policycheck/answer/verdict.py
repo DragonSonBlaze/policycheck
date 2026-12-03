@@ -143,10 +143,15 @@ def run_verdict(
     clauses: list[ClauseRow],
     dependency_tags: bool = False,
     reasoning: bool = True,
+    prebuilt_user: str | list[dict] | None = None,
 ) -> VerdictRun:
     """One structured verdict call over the given clauses (primary clauses first, then setup-d expansions).
-    reasoning=False uses the schema without the reasoning field and the prompt without the steps (ablation)."""
-    user = build_verdict_user_prompt(scenario, facts, clauses, dependency_tags)
+    reasoning=False uses the schema without the reasoning field and the prompt without the steps (ablation).
+    prebuilt_user replaces the standard user message (P3 long-context baseline: a cached block of the whole policy);
+    the clauses still define the ids the findings may cite."""
+    user = prebuilt_user if prebuilt_user is not None else build_verdict_user_prompt(
+        scenario, facts, clauses, dependency_tags
+    )
     schema = VerdictOutput if reasoning else VerdictOutputNoReasoning
     raw, meta = call_structured(
         "verdict",

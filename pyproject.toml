@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.14.0",
+    "fastapi>=0.165.1",
     "numpy>=2.5.5",
     "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.9",
@@ -19,6 +20,7 @@ dependencies = [
     "rapidfuzz>=3.14.6",
     "sentence-transformers>=6.3.0",
     "typer>=0.29.3",
+    "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
@@ -39,5 +41,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]

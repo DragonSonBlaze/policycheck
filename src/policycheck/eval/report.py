@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from policycheck.config import Settings
+from policycheck.eval.gap import GapSummary
 from policycheck.eval.metrics import KS, LATENCY_STAGES, VERDICTS, Metrics
+from policycheck.eval.stats import PairedDelta
 from policycheck.eval.trace import CaseTrace
 from policycheck.llm.provenance import Provenance
 
@@ -23,8 +25,16 @@ def ms(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1f}"
 
 
+def pct_ci(metrics: Metrics, key: str, value: float | None) -> str:
+    """A share with its bootstrap 95% interval when the run has one: "85.0% [70.0, 95.0]"."""
+    if value is None or key not in metrics.ci:
+        return pct(value)
+    _point, lo, hi = metrics.ci[key]
+    return f"{pct(value)} [{lo * 100:.1f}, {hi * 100:.1f}]"
+
+
 def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
-    """Label and formatted value for each row of the metric table."""
+    """Label and formatted value for each row of the metric table. Headline shares carry their 95% CI."""
     rows: list[tuple[str, str]] = [
         ("cases scored (labelled, no error)", str(metrics.n_cases)),
         ("cases with a non-empty gold set", str(metrics.n_with_gold)),
@@ -32,15 +42,15 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
         ("errored cases (not scored)", str(metrics.n_errors)),
     ]
     for k in KS:
-        rows.append((f"recall@{k}", pct(metrics.recall[f"recall@{k}"])))
+        rows.append((f"recall@{k}", pct_ci(metrics, f"recall@{k}", metrics.recall[f"recall@{k}"])))
     rows.append(("recall@30, fused pool (reranker ceiling)", pct(metrics.recall_fused_pool)))
     rows.append(("hit@5", pct(metrics.hit_at_5)))
-    rows.append(("verdict accuracy", pct(metrics.verdict_accuracy)))
-    rows.append(("citation precision", pct(metrics.citation_precision)))
-    rows.append(("citation recall", pct(metrics.citation_recall)))
+    rows.append(("verdict accuracy", pct_ci(metrics, "verdict_accuracy", metrics.verdict_accuracy)))
+    rows.append(("citation precision", pct_ci(metrics, "citation_precision", metrics.citation_precision)))
+    rows.append(("citation recall", pct_ci(metrics, "citation_recall", metrics.citation_recall)))
     rows.append(("unsupported answer, part 1 (gold insufficient, system answered)", pct(metrics.unsupported_part1)))
     rows.append(("unsupported answer, part 2 (answered, no gold or acceptable finding)", pct(metrics.unsupported_part2)))
-    rows.append(("unsupported answer, combined", pct(metrics.unsupported_combined)))
+    rows.append(("unsupported answer, combined", pct_ci(metrics, "unsupported_combined", metrics.unsupported_combined)))
     rows.append(("quote verified rate (verified / checked quotes)", pct(metrics.quote_verified_rate)))
     rows.append((f"quotes checked (n)", str(metrics.n_quotes)))
     rows.append(("abstention rate (insufficient_information given)", pct(metrics.abstention_rate)))
@@ -56,7 +66,7 @@ def metric_rows(metrics: Metrics) -> list[tuple[str, str]]:
         rows.append((f"latency {stage} p50 / p95 (ms, n={int(info['n'])})", f"{ms(info['p50'])} / {ms(info['p95'])}"))
     if metrics.n_dependency_cases or metrics.via_contribution:
         rows.append(("dependency-closure recall", pct(metrics.dependency_closure_recall)))
-        rows.append((f"exception recall (n={metrics.n_exception_cases})", pct(metrics.exception_recall)))
+        rows.append((f"exception recall (n={metrics.n_exception_cases})", pct_ci(metrics, "exception_recall", metrics.exception_recall)))
         rows.append(("verdict accuracy, decided-by-exception cases", pct(metrics.verdict_accuracy_exception)))
         rows.append(
             ("expansion tokens per case (mean)", "n/a" if metrics.tokens_added_mean is None else f"{metrics.tokens_added_mean:.0f}")
@@ -110,6 +120,48 @@ def via_table(metrics: Metrics) -> str:
     for via_type, counts in sorted(metrics.via_contribution.items()):
         share = counts["cited"] / counts["shown"] if counts["shown"] else None
         lines.append(f"| {via_type} | {counts['shown']} | {counts['cited']} | {pct(share)} |")
+    return "\n".join(lines)
+
+
+def gap_section(gap: GapSummary | None) -> str:
+    """Phase-0 gap: rates, the taxonomy of missed clauses by clause_type and by graph reachability, the go/no-go line."""
+    if gap is None or gap.n_cases == 0:
+        return "_No gap measured: no labelled case with a retrieved context from this run._"
+
+    def p(value: float | None) -> str:
+        return pct(value)
+
+    lines = [
+        f"- cases measured: {gap.n_cases} ({gap.n_cases_with_targets} with a gold clause or dependency)",
+        f"- missed share of gold + dependency clauses (mean per case): {p(gap.mean_missed_rate)}",
+        f"- missed clauses: {gap.n_missed}; graph-reachable (one hop from a primary): {gap.n_recoverable}",
+        f"- recoverable share, pooled over missed clauses: {p(gap.recoverable_share)}",
+        f"- recoverable share, mean per case with a miss: {p(gap.mean_recoverable_share)}",
+        f"- noise added (expansions not in the gold set), mean clauses per case: "
+        f"{'n/a' if gap.mean_noise_added is None else f'{gap.mean_noise_added:.2f}'}",
+        f"- noise share of the final context (mean per case): {p(gap.mean_noise_rate)}",
+        "",
+        "| clause_type | missed | graph-reachable | not reachable |",
+        "|---|---|---|---|",
+    ]
+    for ctype, row in gap.taxonomy_by_type.items():
+        lines.append(f"| {ctype} | {row['missed']} | {row['recoverable']} | {row['not_recoverable']} |")
+    if not gap.taxonomy_by_type:
+        lines.append("| none | 0 | 0 | 0 |")
+    lines += ["", f"**{gap.go_no_go}**"]
+    return "\n".join(lines)
+
+
+def paired_section(base_id: str, deltas_by_run: Sequence[tuple[str, list[PairedDelta]]]) -> str:
+    """Paired differences (run minus the base run) with the bootstrap 95% CI. significant: the CI excludes 0."""
+    lines = [f"Paired differences against `{base_id}` (same cases; CI excludes 0 = significant).", ""]
+    lines += ["| run | metric | n | delta | 95% CI | significant |", "|---|---|---|---|---|---|"]
+    for run_id, deltas in deltas_by_run:
+        for d in deltas:
+            lines.append(
+                f"| {run_id} | {d.metric} | {d.n} | {d.delta * 100:+.1f} pts | [{d.lo * 100:+.1f}, {d.hi * 100:+.1f}] "
+                f"| {'significant' if d.significant else 'no'} |"
+            )
     return "\n".join(lines)
 
 
@@ -229,6 +281,25 @@ def render_sweep(run_id: str, setup: str, split: str, rows: Sequence[dict], retr
     return "\n".join(parts)
 
 
+def _ci_note(metrics: Metrics) -> list[str]:
+    if not metrics.ci:
+        return []
+    return [
+        "_Headline shares show a bootstrap 95% interval over cases (percentile, resamples and seed from config.yaml)._",
+        "",
+    ]
+
+
+def _warnings_block(traces: Sequence[CaseTrace]) -> list[str]:
+    seen: dict[str, None] = {}
+    for trace in traces:
+        for message in trace.warnings:
+            seen.setdefault(message, None)
+    if not seen:
+        return []
+    return ["## Warnings", "", *[f"- {message}" for message in seen], ""]
+
+
 def render_summary(
     run_id: str,
     traces: Sequence[CaseTrace],
@@ -254,6 +325,12 @@ def render_summary(
         "",
         metric_table(metrics),
         "",
+        *_ci_note(metrics),
+        "## Phase-0 gap (graph reachability of missed clauses)",
+        "",
+        gap_section(metrics.gap),
+        "",
+        *_warnings_block(traces),
         "## Calibration (accuracy per confidence level)",
         "",
         calibration_table(metrics),
@@ -284,15 +361,24 @@ def render_compare(
     run_ids: Sequence[str],
     metrics_by_run: Sequence[Metrics],
     provenances: Sequence[Provenance | None] | None = None,
+    paired: Sequence[tuple[str, list[PairedDelta]]] | None = None,
 ) -> str:
     """Metrics side by side, one column per run. With provenances: the prompt versions, model ids and config hash of
-    each run, and a warning for every prompt whose version differs between the runs (their numbers are not comparable)."""
+    each run, and a warning for every prompt whose version differs between the runs (their numbers are not comparable).
+    With paired: the paired differences of each later run against the first."""
     header = "| metric | " + " | ".join(run_ids) + " |"
     lines = [header, "|---" * (len(run_ids) + 1) + "|"]
     per_run = [dict(metric_rows(m)) for m in metrics_by_run]
     labels = [label for label, _ in metric_rows(metrics_by_run[0])] if metrics_by_run else []
     for label in labels:
         lines.append(f"| {label} | " + " | ".join(row.get(label, "n/a") for row in per_run) + " |")
+    gap_lines = ["", "| gap | " + " | ".join(run_ids) + " |", "|---" * (len(run_ids) + 1) + "|"]
+    gap_lines.append("| recoverable share (pooled) | " + " | ".join(
+        pct(m.gap.recoverable_share) if m.gap else "n/a" for m in metrics_by_run) + " |")
+    gap_lines.append("| missed clauses | " + " | ".join(str(m.gap.n_missed) if m.gap else "n/a" for m in metrics_by_run) + " |")
+    lines += gap_lines
+    if paired and len(paired) >= 1:
+        lines += ["", paired_section(run_ids[0], paired)]
     if provenances is None:
         return "\n".join(lines)
     lines += ["", "| provenance | " + " | ".join(run_ids) + " |", "|---" * (len(run_ids) + 1) + "|"]
