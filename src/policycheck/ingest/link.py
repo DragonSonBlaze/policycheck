@@ -26,7 +26,9 @@ from typing import Literal, get_args
 
 from pydantic import BaseModel, Field
 
-from policycheck.ingest.refs import CONTAINER_MAX_CHILDREN, clause_keys, normalize_key
+from rapidfuzz import fuzz
+
+from policycheck.ingest.refs import NAME_MATCH_MIN, R1_RE, clause_keys, normalize_key
 from policycheck.ingest.segment import Clause, RawRef
 
 EdgeType = Literal[
@@ -39,6 +41,7 @@ EdgeType = Literal[
     "LIMITED_BY_TABLE",
     "REFERS_TO",
     "SUMMARISED_BY",
+    "PART_OF",
 ]
 EDGE_TYPES: tuple[str, ...] = get_args(EdgeType)
 Method = Literal["rule", "structure", "term", "llm"]
@@ -65,13 +68,24 @@ NOTE_HEADING_RE = re.compile(r"^(?:Note|Notes|Special Conditions?|Proportionate 
 BARE_CONDITION_RE = re.compile(r"^Conditions?:?$")
 NOT_A_NOTE_RE = re.compile(r"^Condition Precedent", re.IGNORECASE)
 HAS_NOTE_CAP = 3
-LIMITED_BY_TABLE_CAP = 10
+LIMITED_BY_TABLE_CAP = 5
+NAME_MATCH_MIN_TABLE = 85
+# R1: a typed cue (or SUMMARISED_BY) reference that resolves to a container never fans out to every child. A plain
+# REFERS_TO may fan out, capped here.
+REFERS_TO_FANOUT_CAP = 3
+# R1: a sentence names a specific child of a container by its sub-letter "(k)" or by its heading (token_set_ratio).
+CHILD_NAME_MIN_SCORE = 85
 NOTE_PARENT_MIN_CHARS = 80
 EVIDENCE_MAX = 300
 SAMPLE_SEED = 20251129
 SAMPLE_PER_TYPE = 15
 HUB_TYPES = ("USES_DEFINITION", "REFERS_TO")
-NON_CLAUSE_TYPES = ("table_row", "cis_row")
+NON_CLAUSE_TYPES = ("table_row", "cis_row", "list_item")
+TYPED_CUE_TYPES = ("OVERRIDES", "EXCEPTION_OF", "SUBJECT_TO")
+SUB_LETTER_RE = re.compile(r"\(([a-z]|[ivx]{1,4})\)")
+NUMBERING_PREFIX_RE = re.compile(r"^\s*(?:[A-H]\.)?\d+(?:\.\d+)*\.?\s*")
+TABLE_GROUP_RE = re.compile(r"^(.*\.t\d+)r\d+$")
+TABLE_ROW_WORDS = 2
 
 
 class Edge(BaseModel):
@@ -108,6 +122,9 @@ class LinkStats:
     limited_no_table: int = 0
     summarised_by: int = 0
     uses_definition: int = 0
+    container_no_target: int = 0
+    part_of: int = 0
+    unresolved_reasons: Counter[str] = field(default_factory=Counter)
 
 
 @dataclass
@@ -150,12 +167,6 @@ def evidence_of(sentence: str) -> str:
     return _squash(sentence)[:EVIDENCE_MAX]
 
 
-def _targets(ref: RawRef) -> list[str]:
-    if ref.target:
-        return [ref.target]
-    return list(ref.children[:CONTAINER_MAX_CHILDREN])
-
-
 def _refs_by_sentence(sentences: list[str], refs: list[RawRef]) -> tuple[dict[int, list[RawRef]], list[RawRef]]:
     """Map each reference to the sentences that contain its raw text. Returns (map, refs found in no sentence)."""
     by_sentence: dict[int, list[RawRef]] = defaultdict(list)
@@ -175,8 +186,86 @@ def _edge(src: str, dst: str, edge_type: EdgeType, sentence: str, method: Method
     return Edge(src=src, dst=dst, type=edge_type, evidence=evidence_of(sentence), method=method)
 
 
-def rule_pass(clause: Clause, stats: LinkStats) -> tuple[list[Edge], list[UnresolvedCue]]:
-    """Typed edges from cue sentences with resolved references, REFERS_TO from plain references (A)."""
+def _ref_key(ref: RawRef) -> str | None:
+    """The section key a container reference names ("Section D.1." -> "D.1")."""
+    m = R1_RE.search(ref.raw)
+    return normalize_key(m.group(1)) if m else None
+
+
+def _name_span(sentence: str) -> str:
+    """The words before the first cue of a sentence, without section codes: the name the sentence gives its subject
+    ("Excluded Providers: (Code- Excl11) of Section D.1. shall not apply" -> "Excluded Providers")."""
+    cue = next((m for _, pattern in CUE_PATTERNS for m in [pattern.search(sentence)] if m), None)
+    span = sentence[: cue.start()] if cue else sentence
+    span = re.sub(r"\(?\s*(?:Code[\s-]*)?Excl\s?\d{2}\s*\)?", " ", span, flags=re.IGNORECASE)
+    span = re.sub(r"\bSection\s+[A-H]?[.\-]?\d+(?:\.\d+)*", " ", span, flags=re.IGNORECASE)
+    span = NUMBERING_PREFIX_RE.sub("", span)
+    return " ".join(span.split()).strip(" :,.-()")
+
+
+def _heading_name(heading: str) -> str:
+    """A clause heading without its printed number ("D.1.11. Excluded Providers" -> "Excluded Providers")."""
+    return " ".join(NUMBERING_PREFIX_RE.sub("", heading).split())
+
+
+def _specific_children(sentence: str, children: list[Clause]) -> list[Clause]:
+    """The child a sentence names: by sub-letter "(k)", else by heading (token_set_ratio >= CHILD_NAME_MIN_SCORE)."""
+    letter = SUB_LETTER_RE.search(sentence)
+    if letter:
+        token = letter.group(1)
+        named = [
+            c
+            for c in children
+            if c.heading.lower().startswith(f"({token})") or c.section_no.lower().endswith(f".{token}")
+        ]
+        if named:
+            return named[:REFERS_TO_FANOUT_CAP]
+    name = _name_span(sentence)
+    if len(name) < 3:
+        return []
+    scored = [c for c in children if _heading_name(c.heading) and fuzz.token_set_ratio(_heading_name(c.heading).lower(), name.lower()) >= CHILD_NAME_MIN_SCORE]
+    return scored[:REFERS_TO_FANOUT_CAP]
+
+
+def _typed_targets(ref: RawRef, sentence: str, src: Clause, lookup: ClauseLookup | None) -> list[str]:
+    """Targets of a typed cue (or SUMMARISED_BY) reference. A clause target is used as is. A container gives one
+    specific child the sentence names, else the container clause itself, else nothing (R1: no fan-out)."""
+    if ref.target:
+        return [ref.target]
+    if not ref.children or lookup is None:
+        return []
+    key = _ref_key(ref)
+    children = [c for c in lookup.children_of(src.policy_id, key, ref.children) if c.clause_id != src.clause_id]
+    specific = _specific_children(sentence, children)
+    if specific:
+        return [c.clause_id for c in specific]
+    own = lookup.container_clause(src.policy_id, key, src.clause_id)
+    return [own.clause_id] if own is not None else []
+
+
+def _plain_targets(ref: RawRef, src: Clause, lookup: ClauseLookup | None) -> list[str]:
+    """Targets of a plain REFERS_TO reference: a clause, or up to REFERS_TO_FANOUT_CAP children of a container."""
+    if ref.target:
+        return [ref.target]
+    return list(ref.children[:REFERS_TO_FANOUT_CAP])
+
+
+def _secondary_targets(ref: RawRef, src: Clause, lookup: ClauseLookup | None) -> list[str]:
+    """A section reference inside a sentence that already has a specific typed target: at most the container clause."""
+    if ref.target:
+        return [ref.target]
+    if lookup is None:
+        return []
+    own = lookup.container_clause(src.policy_id, _ref_key(ref), src.clause_id)
+    return [own.clause_id] if own is not None else []
+
+
+def rule_pass(clause: Clause, stats: LinkStats, lookup: ClauseLookup | None = None) -> tuple[list[Edge], list[UnresolvedCue]]:
+    """Typed edges from cue sentences, REFERS_TO from plain references (A).
+
+    A cue sentence with an ExclNN code (R2) sends its typed edge to that clause only; other section references in
+    the sentence become REFERS_TO at most. A typed reference to a container never fans out (R1): it goes to a
+    specific child the sentence names, else to the container clause, else the cue is left unresolved."""
     sentences = split_sentences(clause.text)
     by_sentence, orphans = _refs_by_sentence(sentences, clause.refs_raw)
     stats.orphan_refs += len(orphans)
@@ -185,22 +274,37 @@ def rule_pass(clause: Clause, stats: LinkStats) -> tuple[list[Edge], list[Unreso
     for idx, sentence in enumerate(sentences):
         stats.sentences += 1
         cue = classify_cue(sentence)
-        refs = by_sentence.get(idx, [])
         # Explicit clause references only (R1-R3). A defined term (R4) is a dependency, not the target a cue
         # switches off, so a cue sentence whose only resolved reference is a term counts as unresolved.
-        resolved = [ref for ref in refs if ref.type != "R4" and _targets(ref)]
-        if cue is not None and not resolved:
+        resolved = [ref for ref in by_sentence.get(idx, []) if ref.type != "R4" and (ref.target or ref.children)]
+        if cue is None:
+            for ref in resolved:
+                for dst in _plain_targets(ref, clause, lookup):
+                    edges.append(_edge(clause.clause_id, dst, "REFERS_TO", sentence, "rule"))
+                    stats.refers_to += 1
+            continue
+        code_refs = [ref for ref in resolved if ref.type == "R2" and ref.target]
+        typed_refs = code_refs or resolved
+        typed: list[tuple[RawRef, str]] = []
+        for ref in typed_refs:
+            targets = _typed_targets(ref, sentence, clause, lookup)
+            if not targets and ref.children:
+                stats.container_no_target += 1
+                stats.unresolved_reasons["container_no_specific_target"] += 1
+            typed.extend((ref, dst) for dst in targets)
+        if not typed:
             stats.cue_unresolved += 1
             cues.append(UnresolvedCue(clause_id=clause.clause_id, sentence=_squash(sentence), cue_type=cue))
             continue
-        if cue is not None:
-            stats.cue_resolved += 1
+        stats.cue_resolved += 1
+        for ref, dst in typed:
+            edges.append(_edge(clause.clause_id, dst, cue, sentence, "rule"))
         for ref in resolved:
-            edge_type: EdgeType = cue if cue is not None else "REFERS_TO"
-            for dst in _targets(ref):
-                edges.append(_edge(clause.clause_id, dst, edge_type, sentence, "rule"))
-                if edge_type == "REFERS_TO":
-                    stats.refers_to += 1
+            if ref in typed_refs:
+                continue
+            for dst in _secondary_targets(ref, clause, lookup):
+                edges.append(_edge(clause.clause_id, dst, "REFERS_TO", sentence, "rule"))
+                stats.refers_to += 1
     return edges, cues
 
 
@@ -213,14 +317,36 @@ class ClauseLookup:
         self.by_key: dict[tuple[str, str], list[Clause]] = defaultdict(list)
         self.siblings: dict[tuple[str, str], list[Clause]] = defaultdict(list)
         self.table_rows: dict[str, list[Clause]] = defaultdict(list)
+        self.children: dict[tuple[str, str], list[Clause]] = defaultdict(list)
         for clause in self.wording:
             for key in clause_keys(clause.section_no, clause.text):
                 self.by_key[(clause.policy_id, key)].append(clause)
+            for ancestor in clause.section_path.split(" > ")[:-1]:
+                bucket = self.children[(clause.policy_id, normalize_key(ancestor))]
+                if clause not in bucket:
+                    bucket.append(clause)
             if " > " in clause.section_path:
                 parent_path = clause.section_path.rsplit(" > ", 1)[0]
                 self.siblings[(clause.policy_id, parent_path)].append(clause)
             if clause.clause_type == "table_row":
                 self.table_rows[clause.policy_id].append(clause)
+
+
+    def children_of(self, policy_id: str, key: str | None, fallback: list[str]) -> list[Clause]:
+        """Every wording child of a container key (not capped); the resolver's capped list when the key is unknown."""
+        kids = self.children.get((policy_id, key), []) if key else []
+        if not kids:
+            kids = [self.by_id[c] for c in fallback if c in self.by_id]
+        return [c for c in kids if _is_prose(c)]
+
+    def container_clause(self, policy_id: str, key: str | None, exclude: str) -> Clause | None:
+        """The prose clause that carries this section key itself (the container's own text), if there is one."""
+        if not key:
+            return None
+        for clause in self.by_key.get((policy_id, key), []):
+            if clause.clause_id != exclude and _is_prose(clause):
+                return clause
+        return None
 
 
 def _is_prose(clause: Clause) -> bool:
@@ -309,28 +435,67 @@ def _dedupe_ids(edges: list[Edge]) -> list[Edge]:
     return out
 
 
-def _table_targets(sentence: str, src: Clause, lookup: ClauseLookup) -> tuple[list[Clause], bool]:
-    """Table rows a LIMITED_BY_TABLE sentence points to. Returns (rows, whether the sentence names no table)."""
+def _table_groups(rows: list[Clause]) -> dict[str, list[Clause]]:
+    """Table rows grouped by their table (section_no without the row part: "C.t7r4" -> "C.t7")."""
+    groups: dict[str, list[Clause]] = defaultdict(list)
+    for row in rows:
+        m = TABLE_GROUP_RE.match(row.section_no)
+        groups[m.group(1) if m else row.section_no].append(row)
+    return groups
+
+
+def _under_of(rows: list[Clause]) -> str:
+    """The "Under:" line of a table group: the heading the table sits under, plus its title."""
+    first = rows[0].text.split("\n", 1)[0]
+    return first[len("Under:"):].strip() if first.startswith("Under:") else ""
+
+
+def _rank_rows(rows: list[Clause], sentence: str) -> list[Clause]:
+    """Rows whose text shares the most content words with the sentence come first (then document order)."""
+    wanted = content_words(sentence)
+    return sorted(rows, key=lambda r: -len(content_words(r.text) & wanted))[:LIMITED_BY_TABLE_CAP]
+
+
+def _table_targets(sentence: str, src: Clause, lookup: ClauseLookup) -> tuple[list[Clause], str | None]:
+    """Table rows a LIMITED_BY_TABLE sentence points to. Returns (rows, reason when none: why it is unresolved).
+
+    A named annexure or table ("Annexure II") needs a table group whose heading matches it (a row labelled with that
+    heading, or an "Under:" line with fuzzy >= 85). "Table below" / "as per the table" needs a group under the same
+    root section whose heading or first row shares >= 2 content words with the source heading or sentence. The
+    page-proximity fallback is gone: a table that is not named is not linked."""
     rows = [r for r in lookup.table_rows.get(src.policy_id, []) if r.clause_id != src.clause_id]
     named = ANNEXURE_NAME_RE.search(sentence)
     if named is not None:
         token = named.group(1)
+        phrase = f"Annexure {token}"
         pattern = re.compile(rf"\bannexure\s+{re.escape(token)}\b", re.IGNORECASE)
-        matched = [r for r in rows if r.heading.strip().lower() == f"annexure {token}".lower() or pattern.search(r.text.split("\n", 1)[0])]
-        return matched, not matched
+        matched = [r for r in rows if r.heading.strip().lower() == phrase.lower() or pattern.search(r.text.split("\n", 1)[0])]
+        for group in _table_groups(rows).values():
+            under = _under_of(group)
+            if under and fuzz.token_set_ratio(phrase.lower(), under.lower()) >= NAME_MATCH_MIN_TABLE:
+                matched.extend(r for r in group if r not in matched)
+        if not matched:
+            return [], "table_not_named"
+        unique = {r.clause_id: r for r in matched}
+        return _rank_rows(list(unique.values()), sentence), None
     if re.search(r"\bschedule\b", sentence, re.IGNORECASE):
-        return [], True  # the Policy Schedule is not in the wording corpus
+        return [], "schedule_not_in_wording"  # the Policy Schedule is not in the wording corpus
     root = src.section_path.split(" > ")[0]
-    near = [
-        r
-        for r in rows
-        if r.page_start in (src.page_end, src.page_end + 1) and r.section_path.split(" > ")[0] == root
-    ]
-    return near, not near
+    wanted = content_words(src.heading) | content_words(sentence)
+    matched = []
+    for group in _table_groups(rows).values():
+        if group[0].section_path.split(" > ")[0] != root:
+            continue
+        table_words = content_words(_under_of(group) + " " + group[0].heading)
+        if len(table_words & wanted) >= TABLE_ROW_WORDS:
+            matched.extend(group)
+    if not matched:
+        return [], "table_not_named"
+    return _rank_rows(matched, sentence), None
 
 
 def limited_by_table_edges(clause: Clause, lookup: ClauseLookup, stats: LinkStats) -> list[Edge]:
-    """LIMITED_BY_TABLE: sentences that send the reader to a table or annexure (B)."""
+    """LIMITED_BY_TABLE: sentences that send the reader to a table or annexure (B). At most LIMITED_BY_TABLE_CAP rows."""
     if clause.doc_type != "wording" or not _is_prose(clause):
         return []
     found: list[Edge] = []
@@ -338,26 +503,24 @@ def limited_by_table_edges(clause: Clause, lookup: ClauseLookup, stats: LinkStat
         if not TABLE_PHRASE_RE.search(sentence):
             continue
         stats.limited_sentences += 1
-        rows, missing = _table_targets(sentence, clause, lookup)
-        if missing:
+        rows, reason = _table_targets(sentence, clause, lookup)
+        if reason is not None:
             stats.limited_no_table += 1
+            stats.unresolved_reasons[reason] += 1
         for row in rows:
             found.append(_edge(clause.clause_id, row.clause_id, "LIMITED_BY_TABLE", sentence, "structure"))
     return _dedupe_ids(found)[:LIMITED_BY_TABLE_CAP]
 
 
-def summarised_by_edges(clause: Clause, stats: LinkStats) -> list[Edge]:
+def summarised_by_edges(clause: Clause, stats: LinkStats, lookup: ClauseLookup | None = None) -> list[Edge]:
     """SUMMARISED_BY: a CIS clause to the wording clauses it cites (B)."""
     if clause.doc_type != "cis":
         return []
     sentences = split_sentences(clause.text) or [clause.text]
     edges: list[Edge] = []
     for ref in clause.refs_raw:
-        targets = _targets(ref)
-        if not targets:
-            continue
         sentence = next((s for s in sentences if _squash(ref.raw) in _squash(s)), clause.text)
-        for dst in targets:
+        for dst in _typed_targets(ref, sentence, clause, lookup):
             edges.append(_edge(clause.clause_id, dst, "SUMMARISED_BY", sentence, "structure"))
             stats.summarised_by += 1
     return edges
@@ -419,17 +582,24 @@ def build_graph(clauses: list[Clause]) -> LinkResult:
     stats = LinkStats()
     edges: list[Edge] = []
     cues: list[UnresolvedCue] = []
+    last_prose: dict[str, Clause] = {}  # R4: the nearest preceding prose clause of each policy (document order)
     for clause in clauses:
         clause.has_inline_exception = False
         if clause.doc_type == "wording" and _is_prose(clause):
             stats.sources += 1
-            rule_edges, clause_cues = rule_pass(clause, stats)
+            rule_edges, clause_cues = rule_pass(clause, stats, lookup)
             edges.extend(rule_edges)
             cues.extend(clause_cues)
             clause.has_inline_exception = bool(clause_cues)
+            last_prose[clause.policy_id] = clause
+        if clause.doc_type == "wording" and clause.clause_type == "list_item":
+            governing = last_prose.get(clause.policy_id)
+            if governing is not None:
+                edges.append(_edge(clause.clause_id, governing.clause_id, "PART_OF", clause.text, "structure"))
+                stats.part_of += 1
         edges.extend(has_note_edges(clause, lookup))
         edges.extend(limited_by_table_edges(clause, lookup, stats))
-        edges.extend(summarised_by_edges(clause, stats))
+        edges.extend(summarised_by_edges(clause, stats, lookup))
         edges.extend(term_pass(clause, stats))
     stats.has_note = sum(1 for e in edges if e.type == "HAS_NOTE")
     unique = sorted(_unique(edges, stats), key=lambda e: (e.src, e.type, e.dst))

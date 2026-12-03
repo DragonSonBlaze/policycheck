@@ -28,7 +28,7 @@ create table if not exists clause (
     page_end     integer not null,
     clause_type  text not null check (clause_type in (
                      'definition', 'benefit', 'exclusion', 'waiting_period', 'sublimit', 'copay',
-                     'condition', 'claims_process', 'cis_row', 'table_row', 'other')),
+                     'condition', 'claims_process', 'cis_row', 'table_row', 'list_item', 'other')),
     defines_term text,
     refs_raw     jsonb not null default '[]'::jsonb,
     refs_out     text[] not null default '{}'
@@ -56,6 +56,12 @@ create table if not exists term_index (
 );
 create index if not exists term_index_policy_term_idx on term_index(policy_id, term_norm);
 
+-- R4: list_item clauses (list printed as a grid) need the type in the check; keep it current for existing tables.
+alter table clause drop constraint if exists clause_clause_type_check;
+alter table clause add constraint clause_clause_type_check check (clause_type in (
+    'definition', 'benefit', 'exclusion', 'waiting_period', 'sublimit', 'copay',
+    'condition', 'claims_process', 'cis_row', 'table_row', 'list_item', 'other'));
+
 -- E1: typed clause dependency edges (data/processed/edges.jsonl). Same policy only (CIS -> wording: SUMMARISED_BY).
 -- Edges are unique per (src, dst, type); in-edge lookups use the dst index.
 create table if not exists clause_edge (
@@ -63,7 +69,7 @@ create table if not exists clause_edge (
     dst        text not null references clause(clause_id),
     type       text not null check (type in (
                    'OVERRIDES', 'EXCEPTION_OF', 'SUBJECT_TO', 'USES_DEFINITION',
-                   'HAS_NOTE', 'PARENT_CONTEXT', 'LIMITED_BY_TABLE', 'REFERS_TO', 'SUMMARISED_BY')),
+                   'HAS_NOTE', 'PARENT_CONTEXT', 'LIMITED_BY_TABLE', 'REFERS_TO', 'SUMMARISED_BY', 'PART_OF')),
     evidence   text not null,
     method     text not null check (method in ('rule', 'structure', 'term', 'llm')),
     confidence real not null default 1.0,
@@ -74,7 +80,7 @@ create table if not exists clause_edge (
 alter table clause_edge drop constraint if exists clause_edge_type_check;
 alter table clause_edge add constraint clause_edge_type_check check (type in (
     'OVERRIDES', 'EXCEPTION_OF', 'SUBJECT_TO', 'USES_DEFINITION',
-    'HAS_NOTE', 'PARENT_CONTEXT', 'LIMITED_BY_TABLE', 'REFERS_TO', 'SUMMARISED_BY'));
+    'HAS_NOTE', 'PARENT_CONTEXT', 'LIMITED_BY_TABLE', 'REFERS_TO', 'SUMMARISED_BY', 'PART_OF'));
 alter table clause_edge drop constraint if exists clause_edge_method_check;
 alter table clause_edge add constraint clause_edge_method_check check (method in ('rule', 'structure', 'term', 'llm'));
 create index if not exists clause_edge_src_idx on clause_edge(src);

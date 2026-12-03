@@ -74,6 +74,7 @@ EXPANSION_EDGE_TYPES = (
     "LIMITED_BY_TABLE",
     "REFERS_TO",
     "SUMMARISED_BY",
+    "PART_OF",
 )
 
 
@@ -99,6 +100,7 @@ class ExpansionConfig(BaseModel):
             "LIMITED_BY_TABLE": 3,
             "REFERS_TO": 3,
             "SUMMARISED_BY": 0,
+            "PART_OF": 1,
         }
     )
     # The retrieval setup that expansion (setup d) starts from: "a" (dense only) or "b" (dense + BM25, RRF).
@@ -116,6 +118,7 @@ class ExpansionConfig(BaseModel):
             "LIMITED_BY_TABLE": 0.6,
             "PARENT_CONTEXT": 0.4,
             "SUMMARISED_BY": 0.2,
+            "PART_OF": 0.9,
         }
     )
 

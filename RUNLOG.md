@@ -880,3 +880,18 @@ SKIPPED/DEVIATIONS:
 - Not run: `ask --setup b` without --facets-file and any `eval --setup b` without a mocked facets call (both make the live facets call). Covered by the mocked test instead.
 - The side-by-side table was produced by a scratch script outside the repo (rank annotation via BM25 top 30 per facet), not a CLI command.
 QUESTIONS: none
+
+## STEP REVIEW-FIX (R1-R4)
+- FIX-R1 (link.py): a typed cue or SUMMARISED_BY reference that resolves to a container no longer fans out. It goes to a specific child the sentence names (ExclNN via the R2 ref, sub-letter "(k)", or heading token_set_ratio >= 85), else the container clause itself, else the cue stays unresolved (reason container_no_specific_target). A cue sentence with an ExclNN code sends its typed edge to that code only; other section refs become REFERS_TO at most. Plain REFERS_TO fan-out capped at 3.
+- FIX-R2 (link.py): page-proximity fallback removed. LIMITED_BY_TABLE needs a named annexure with a matching table group, or "table below" with >= 2 shared content words; cap 5 rows; else reason table_not_named.
+- FIX-R3 (refs.py): a captured name that matches no candidate heading or defined term (token_set_ratio >= 85, or acronym of the heading/term) is left unresolved (reason name_mismatch). Nested parentheses in names are now read ("(Pre-Existing Disease (PED))").
+- FIX-R4 (segment.py, tables.py, link.py, schema.sql, config): tables where >= 70% of cells are short non-numeric phrases, with no numeric column and no attribute header, become one list_item clause per cell ("<governing prose heading>: <cell>", section_no "<parent>.t<n>i<k>"). PART_OF edge list_item -> nearest preceding prose clause (weight 0.9, cap 1). Numeric-only rows carry "Row label" and the table heading.
+- Refs gate: PASS. Overall wording 95.8%; abhi 98.0 (of 100), bajaj 100 (18), hdfc 90.5 (42), icici 100 (5), tata 94.0 (84), uiic 100 (14). Name-mismatch guard flipped 5 refs to unresolved.
+- Edge stats before -> after: OVERRIDES 14->9, EXCEPTION_OF 7->7, SUBJECT_TO 17->11, USES_DEFINITION 2294->2349, HAS_NOTE 8->8, PARENT_CONTEXT 591->591, LIMITED_BY_TABLE 93->27, REFERS_TO 94->93, SUMMARISED_BY 193->193, PART_OF 0->197, total 3311->3485.
+- Clauses table_row -> table_row / list_item: abhi 508->500 / 26; bajaj 417->406 / 24; hdfc 155->141 / 45; icici 256->256 / 0; tata 97->59 / 76; uiic 173->163 / 26; total 1606->1525 / 197.
+- hdfc-optima-secure:wording:C.t7i14 "Specified Disease/Procedure waiting period: Joint replacement surgeries" -> PART_OF Excl02.
+- Knee demo (setup b and d, base b): C.t7i14 ranks 1; Excl02 (its PART_OF target) ranks 4.
+- Protect demo (setup d, base b): top 10 still dominated by D.t17 numeric-start rows (not numeric-only, so serialisation kept); B.2.3 added via OVERRIDES from C.g3.3. Open issue.
+- Edge QA sample: data/processed/edge_qa_after_fix.md (seed 7, 20 per type).
+- Tests: 371 passed, 3 deselected. Updated test_link (container fan-out, table-below), test_refs (acronym/mismatch added; hyphen fixture gets a heading), test_segment (table-row fixture changed to an attribute header; list-grid and numeric-row tests added). No a0/a regression test needed changes.
+- Deviations: base_setup set to b only for the setup-d runs (temporary edit, restored to a). docs/ not updated (out of scope): ARCHITECTURE still lists the old enums.

@@ -52,7 +52,10 @@ def test_bm25_puts_waiting_period_clauses_first_not_grace_period(db: psycopg.Con
     words, so the waiting-period clauses lead."""
     top5 = [c.clause_id for c in bm25_candidates(db, PHRASE, POLICY, load_settings())[:5]]
     assert f"{POLICY}:wording:A.g2.30" in top5  # "Waiting Period" definition
-    assert f"{POLICY}:wording:Excl02" in top5  # specified disease waiting period
+    # Specified-disease waiting period: either the Excl02 rule itself or, since list grids became per-cell
+    # list items (review fix R4), its "Joint replacement surgeries" item, which is PART_OF Excl02.
+    specified_wp = {f"{POLICY}:wording:Excl02", f"{POLICY}:wording:C.t7i14"}
+    assert specified_wp & set(top5)
     assert f"{POLICY}:wording:A.17" not in top5  # Grace Period
 
 

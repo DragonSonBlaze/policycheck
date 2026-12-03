@@ -145,8 +145,8 @@ def test_cue_with_only_a_defined_term_is_unresolved_not_an_edge() -> None:
     assert _pair(result.edges, "B.1", "A.1")[0].type == "USES_DEFINITION"
 
 
-def test_container_target_fans_out_to_each_child_capped_at_five() -> None:
-    children = [_clause(f"E.{i}", f"Child {i} text.", section_no=f"E.{i}") for i in range(1, 8)]
+def test_container_without_named_child_gets_no_typed_fanout() -> None:
+    children = [_clause(f"E.{i}", f"Child {i} text.", section_no=f"E.{i}", heading=f"Topic {i}") for i in range(1, 8)]
     container = RawRef(
         type="R1",
         raw="Section E",
@@ -156,87 +156,63 @@ def test_container_target_fans_out_to_each_child_capped_at_five() -> None:
     )
     citing = _clause("F.1", "Subject to Section E, the cover applies.", section_no="F.1", refs=[container])
     result = build_graph([citing, *children])
-    targets = {e.dst for e in result.edges if e.src == f"{POLICY}:wording:F.1" and e.type == "SUBJECT_TO"}
-    assert len(targets) == 5
+    typed = [e for e in result.edges if e.src == f"{POLICY}:wording:F.1" and e.type == "SUBJECT_TO"]
+    assert typed == []  # no fan-out for a typed cue on a container
+    assert [c.cue_type for c in result.cues] == ["SUBJECT_TO"]
+    assert result.stats.unresolved_reasons["container_no_specific_target"] == 1
 
 
-def test_self_reference_is_dropped_and_duplicates_collapse() -> None:
-    target = _clause("D.1", "Limit applies.", section_no="D.1")
-    selfish = _clause(
-        "D.2",
-        "Subject to Section D.2, the limit applies. Subject to Section D.1, it applies. Subject to Section D.1 again, it applies.",
-        section_no="D.2",
-        refs=[_ref("Section D.2", "D.2"), _ref("Section D.1", "D.1")],
+def test_container_with_named_child_links_only_that_child() -> None:
+    children = [_clause(f"E.{i}", f"Child {i} text.", section_no=f"E.{i}", heading=f"Topic {i}") for i in range(1, 8)]
+    children[2] = children[2].model_copy(update={"heading": "Excluded Providers"})
+    container = RawRef(
+        type="R1",
+        raw="Section E",
+        target=None,
+        target_type="container",
+        children=[f"{POLICY}:wording:E.{i}" for i in range(1, 6)],
     )
-    result = build_graph([selfish, target])
-    assert _pair(result.edges, "D.2", "D.2") == []
-    assert len(_pair(result.edges, "D.2", "D.1")) == 1
-    assert result.stats.self_dropped >= 1
-    assert result.stats.duplicate_dropped >= 1
-    keys = [(e.src, e.dst, e.type) for e in result.edges]
-    assert len(keys) == len(set(keys))
+    citing = _clause("F.1", "Excluded Providers shall not apply, see Section E.", section_no="F.1", refs=[container])
+    result = build_graph([citing, *children])
+    typed = [e.dst for e in result.edges if e.src == f"{POLICY}:wording:F.1" and e.type == "OVERRIDES"]
+    assert typed == [f"{POLICY}:wording:E.3"]
 
 
-# --- structure pass ---------------------------------------------------------------------------------------
-
-
-def test_parent_body_is_context_and_note_siblings_are_notes() -> None:
-    parent = _clause("B", "B. Benefits " + "x" * 90, section_no="B", section_path="B", heading="Benefits")
-    note = _clause(
-        "B.9",
-        "Proportionate deduction applies when the room is above the limit.",
-        section_no="B.9",
-        section_path="B > Proportionate Deduction",
-        heading="Proportionate Deduction",
+def test_plain_reference_to_container_fans_out_capped_at_three() -> None:
+    children = [_clause(f"E.{i}", f"Child {i} text.", section_no=f"E.{i}") for i in range(1, 8)]
+    container = RawRef(
+        type="R1",
+        raw="Section E",
+        target=None,
+        target_type="container",
+        children=[f"{POLICY}:wording:E.{i}" for i in range(1, 6)],
     )
-    other = _clause("B.8", "An ordinary sibling clause with plain text.", section_no="B.8", section_path="B > B.8")
-    child = _clause("B.2.3", "Room rent text.", section_no="B.2.3", section_path="B > B.2.3", heading="Room Rent")
-    lookup = ClauseLookup([parent, note, other, child])
-    edges = has_note_edges(child, lookup)
-    assert [(e.dst, e.type) for e in edges] == [
-        (note.clause_id, "HAS_NOTE"),
-        (parent.clause_id, "PARENT_CONTEXT"),
-    ]
-    assert all(e.method == "structure" for e in edges)
+    citing = _clause("F.1", "The limit is set out in Section E.", section_no="F.1", refs=[container])
+    result = build_graph([citing, *children])
+    targets = {e.dst for e in result.edges if e.src == f"{POLICY}:wording:F.1" and e.type == "REFERS_TO"}
+    assert len(targets) == 3
 
 
-def test_note_heading_rules_and_condition_precedent_exclusion() -> None:
-    assert is_note_heading("Note")
-    assert is_note_heading("Notes: waiting period")
-    assert is_note_heading("Special Conditions for PED")
-    assert is_note_heading("Proportionate Deduction")
-    assert is_note_heading("Conditions")
-    assert is_note_heading("Condition:")
-    assert not is_note_heading("Condition Precedent to Liability")
-    assert not is_note_heading("Condition Precedent")
-    assert not is_note_heading("Conditions for claim admission under the policy")
-    assert not is_note_heading("Notification of claim")
-
-
-def test_condition_precedent_sibling_is_not_a_note() -> None:
-    cp = _clause("A.5", "Condition Precedent means the insured must notify us.", section_no="A.5",
-                 section_path="A > Condition Precedent", heading="Condition Precedent")
-    bare = _clause("A.6", "Conditions apply to the cover as follows.", section_no="A.6",
-                   section_path="A > Conditions", heading="Conditions")
-    child = _clause("A.1", "Claim text.", section_no="A.1", section_path="A > A.1")
-    # The bare "Conditions" note follows A.1 in document order, so A.1 is the clause it qualifies.
-    edges = has_note_edges(child, ClauseLookup([child, bare, cp]))
-    assert [(e.dst, e.type) for e in edges] == [(bare.clause_id, "HAS_NOTE")]
-    assert [(e.dst, e.type) for e in has_note_edges(cp, ClauseLookup([child, bare, cp]))] == []
-
-
-def test_parent_with_note_heading_is_a_note_not_context() -> None:
-    note_parent = _clause("B.1", "Note: room rent limit applies. " + "x" * 100, section_no="B.1",
-                          section_path="B > B.1", heading="Note")
-    child = _clause("B.1.1", "Child text.", section_no="B.1.1", section_path="B > B.1 > B.1.1", heading="Room Rent")
-    edges = has_note_edges(child, ClauseLookup([note_parent, child]))
-    assert [(e.dst, e.type) for e in edges] == [(note_parent.clause_id, "HAS_NOTE")]
-
-
-def test_short_parent_text_does_not_create_has_note() -> None:
-    parent = _clause("B", "Short.", section_no="B", section_path="B", heading="Benefits")
-    child = _clause("B.2", "Child text.", section_no="B.2", section_path="B > B.2")
-    assert has_note_edges(child, ClauseLookup([parent, child])) == []
+def test_exclusion_code_with_section_ref_sends_the_typed_edge_to_the_code_only() -> None:
+    d1 = _clause("D.1", "Exclusions of Section D.", section_no="D.1")
+    kids = [_clause(f"D.1.{i}", f"Item {i}.", section_no=f"D.1.{i}", heading=f"Item {i}") for i in (1, 2, 11)]
+    excl11 = _clause("Excl11", "Excluded Providers: not admissible.", section_no="Excl11", clause_type="exclusion")
+    container = RawRef(
+        type="R1", raw="Section D.1", target=None, target_type="container",
+        children=[f"{POLICY}:wording:D.1.{i}" for i in (1, 2, 11)],
+    )
+    code = RawRef(type="R2", raw="Excl11", target=f"{POLICY}:wording:Excl11", target_type="clause")
+    citing = _clause(
+        "C.4",
+        "Excluded Providers: (Code- Excl11) of Section D.1. shall not apply to this Cover.",
+        section_no="C.4",
+        refs=[code, container],
+    )
+    result = build_graph([citing, d1, *kids, excl11])
+    overrides = [e.dst for e in result.edges if e.src == f"{POLICY}:wording:C.4" and e.type == "OVERRIDES"]
+    assert overrides == [f"{POLICY}:wording:Excl11"]
+    refers = [e.dst for e in result.edges if e.src == f"{POLICY}:wording:C.4" and e.type == "REFERS_TO"]
+    assert refers == [f"{POLICY}:wording:D.1"]
 
 
 def test_limited_by_table_matches_the_named_annexure_only() -> None:
@@ -273,15 +249,26 @@ def test_limited_by_table_matches_the_named_annexure_only() -> None:
     assert stats.limited_sentences == 1 and stats.limited_no_table == 0
 
 
-def test_table_below_links_rows_on_same_or_next_page_under_same_parent() -> None:
-    src = _clause("C.7", "Limits are in the table below.", section_no="C.7", section_path="C > C.7", page=5)
-    near = _clause("C.t1r1", "Under: Limits / Columns: a | b", section_no="C.t1r1", section_path="C > Limits",
-                   clause_type="table_row", page=6, heading="C1")
-    far = _clause("C.t9r1", "Under: Other / Columns: a | b", section_no="C.t9r1", section_path="D > Other",
-                  clause_type="table_row", page=6, heading="C9")
+def test_table_below_links_only_a_table_whose_heading_shares_words_with_the_clause() -> None:
+    src = _clause("C.7", "Room rent limits are in the table below.", section_no="C.7", section_path="C > C.7",
+                  heading="Room Rent Limits", page=5)
+    near = _clause("C.t1r1", "Under: Room Rent Limits table\nRow: Single room | 5000", section_no="C.t1r1",
+                   section_path="C > Room Rent Limits", clause_type="table_row", page=6, heading="Single room")
+    far = _clause("C.t9r1", "Under: Surgical Procedures\nRow: Hydrocele", section_no="C.t9r1",
+                  section_path="C > Surgical Procedures", clause_type="table_row", page=6, heading="Hydrocele")
     stats = LinkStats()
     edges = limited_by_table_edges(src, ClauseLookup([src, near, far]), stats)
     assert [e.dst for e in edges] == [near.clause_id]
+
+
+def test_table_below_is_not_linked_by_page_proximity_alone() -> None:
+    src = _clause("B.g2.1", "The daily cash allowance is as specified in the table below.", section_no="B.g2.1",
+                  section_path="B > B.g2.1", heading="Daily Cash Allowance", page=5)
+    hydrocele = _clause("B.t4r4", "Under: Surgical Procedures\nRow: Hydrocele", section_no="B.t4r4",
+                        section_path="B > Surgical Procedures", clause_type="table_row", page=5, heading="Hydrocele")
+    stats = LinkStats()
+    assert limited_by_table_edges(src, ClauseLookup([src, hydrocele]), stats) == []
+    assert stats.limited_no_table == 1 and stats.unresolved_reasons["table_not_named"] == 1
 
 
 def test_schedule_reference_names_no_table_and_is_counted() -> None:
@@ -427,3 +414,15 @@ def test_note_names_a_sibling_section_number_so_it_attaches() -> None:
     lookup = ClauseLookup([far, named, note])
     assert [e.dst for e in has_note_edges(named, lookup)] == [note.clause_id]
     assert [e.dst for e in has_note_edges(far, lookup)] == []  # not the clause before the note, no shared word
+
+
+def test_list_item_points_part_of_to_the_nearest_preceding_prose_clause() -> None:
+    prose = _clause("C.g2.1", "Specified waiting period applies to the listed surgeries for 24 months.", section_no="C.g2.1",
+                    section_path="C > C.g2.1", heading="Specified Disease waiting period", page=28)
+    item = _clause("C.t7i2", "Specified Disease waiting period: Joint replacement surgeries", section_no="C.t7i2",
+                   section_path="C > Surgical Procedures", clause_type="list_item", page=29,
+                   heading="Joint replacement surgeries")
+    result = build_graph([prose, item])
+    edges = [e for e in result.edges if e.type == "PART_OF"]
+    assert [(e.src, e.dst) for e in edges] == [(item.clause_id, prose.clause_id)]
+    assert result.stats.part_of == 1

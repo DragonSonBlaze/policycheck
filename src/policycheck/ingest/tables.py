@@ -177,3 +177,45 @@ def extract_wording_tables(pdf_path: Path) -> dict[int, list[WordingTable]]:
         if headings:
             previous = headings[-1][1]
     return result
+
+
+# R4: a list printed as a grid. Words that make a first row a real column header ("Plan | Sum Insured | Limit").
+ATTRIBUTE_HEADER_WORDS = frozenset({
+    "sum", "insured", "limit", "limits", "amount", "premium", "plan", "plans", "age", "days", "months", "years",
+    "period", "copay", "co-pay", "sublimit", "sub-limit", "room", "rent", "type", "category", "zone", "city",
+    "cover", "coverage", "rate", "rates", "benefit", "benefits", "deductible", "charges", "percentage",
+    "variant", "option", "tier", "level", "ward", "entitlement", "eligibility", "no", "no.", "s.", "item", "description",
+    "rs", "rs.",
+})
+LIST_GRID_MIN_PHRASE_SHARE = 0.7
+LIST_GRID_MAX_PHRASE_WORDS = 8
+LIST_GRID_NUMERIC_COLUMN_SHARE = 0.5
+
+
+def is_numeric_cell(text: str) -> bool:
+    """A cell that holds a number, amount or percentage (any digit counts)."""
+    return re.search(r"\d", text) is not None
+
+
+def is_list_grid(rows: list[list[str]]) -> bool:
+    """R4: True when the grid is a list printed as a table, not a table with attributes.
+
+    All of: at least 70% of the non-empty cells are phrases of at most 8 words and not numeric; no column is mostly
+    numeric; and the first row does not read as a header of attribute names (see ATTRIBUTE_HEADER_WORDS).
+    """
+    cells = [c for r in rows for c in r if c]
+    if len(cells) < 2:
+        return False
+    phrases = [c for c in cells if not is_numeric_cell(c) and len(c.split()) <= LIST_GRID_MAX_PHRASE_WORDS]
+    if len(phrases) / len(cells) < LIST_GRID_MIN_PHRASE_SHARE:
+        return False
+    width = max(len(r) for r in rows)
+    for j in range(width):
+        column = [r[j] for r in rows if j < len(r) and r[j]]
+        if len(column) >= 2 and sum(is_numeric_cell(c) for c in column) / len(column) >= LIST_GRID_NUMERIC_COLUMN_SHARE:
+            return False
+    if rows and rows[0]:
+        words = {w.lower().strip(",:") for c in rows[0] if c for w in c.split()}
+        if words & ATTRIBUTE_HEADER_WORDS:
+            return False
+    return True

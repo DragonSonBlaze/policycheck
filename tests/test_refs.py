@@ -202,7 +202,9 @@ def test_hyphenated_section_reads_as_dotted_key_and_stops_before_parenthesis() -
 
 
 def test_hyphenated_section_reference_resolves_to_the_dotted_clause() -> None:
-    target = _clause("B.1.1", "Hospitalization expenses are covered up to the limit.")
+    target = _clause("B.1.1", "Hospitalization expenses are covered up to the limit.").model_copy(
+        update={"heading": "Hospitalization Expenses"}
+    )
     source = _clause("B.2", "Cover is subject to the limit in Section B-1.1(Hospitalization Expenses).")
     out, _, _, _ = run_refs([target, source])
     resolved = next(c for c in out if c.clause_id == "pol-a:wording:B.2")
@@ -282,3 +284,28 @@ def test_extract_name_reads_parenthesised_and_dashed_names_only() -> None:
     assert extract_name("Section C.2 - Specific Exclusions shall not apply", 11) == "Specific Exclusions shall not apply"
     assert extract_name("Exclusion (k) of Section C.2 (k) applies", 28) is None  # a sub-item, not a name
     assert extract_name("as per Section 4.2 and so on", 18) is None
+
+
+# R3: a captured name must match a candidate heading or defined term (or be its acronym), else the ref is unresolved.
+
+
+def test_acronym_in_parenthesised_name_matches_the_defined_term() -> None:
+    portability = _clause("B.1.49", "Portability text.", clause_type="benefit").model_copy(update={"heading": "Portability"})
+    ped = _clause("A.2", "Pre-Existing Disease means any condition.", clause_type="definition",
+                  defines_term="Pre-Existing Disease").model_copy(update={"heading": "Pre-Existing Disease"})
+    source = _clause("C.13.2", "Optional reduction applies to Section B.1.49 (PED) waiting periods.", clause_type="benefit")
+    out, _, unresolved, stats = run_refs([portability, ped, source])
+    src = next(c for c in out if c.clause_id == "pol-a:wording:C.13.2")
+    assert [r.target for r in src.refs_raw if r.type == "R1"] == ["pol-a:wording:A.2"]
+    assert stats.name_mismatch == 0
+
+
+def test_mismatched_name_stays_unresolved_instead_of_the_key_candidate() -> None:
+    portability = _clause("B.1.49", "Portability text.", clause_type="benefit").model_copy(update={"heading": "Portability"})
+    source = _clause("C.13.2", "Optional reduction applies to Section B.1.49 (Hospitalisation) waiting periods.",
+                     clause_type="benefit")
+    out, _, unresolved, stats = run_refs([portability, source])
+    src = next(c for c in out if c.clause_id == "pol-a:wording:C.13.2")
+    assert [r.target for r in src.refs_raw if r.type == "R1"] == [None]
+    assert [u.reason for u in unresolved if u.ref_type == "R1"] == ["name_mismatch"]
+    assert stats.name_mismatch == 1

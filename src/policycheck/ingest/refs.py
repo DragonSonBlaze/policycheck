@@ -26,7 +26,7 @@ from rapidfuzz import fuzz
 from policycheck.ingest.segment import Clause, RawRef
 
 # Name anchor: the name written after a reference ("Section B-1 (Base Coverage)", "Section C.2 - Specific Exclusions").
-NAME_PAREN_RE = re.compile(r"^\s*\(([^()]{3,80})\)")
+NAME_PAREN_RE = re.compile(r"^\s*\(((?:[^()]|\([^()]*\)){3,120})\)")  # one nesting level: "(Pre-Existing Disease (PED))"
 NAME_DASH_RE = re.compile(r"^\s*[-–:]\s*([^\n]{3,200})")
 NAME_PUNCT_SPLIT_RE = re.compile(r"[.,;:()\[\]]")
 NAME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'&/]*")
@@ -56,7 +56,8 @@ GROUP_SEGMENT_RE = re.compile(r"\.g\d+(?=\.|$)")
 LETTER_DIGIT_RE = re.compile(r"^([A-H])(?=\d)")
 LETTER_HYPHEN_RE = re.compile(r"^([A-H])-(?=\d)")  # "B-1.1" reads as "B.1.1"
 ROOT_RE = re.compile(r"^([A-H])(?=[.\-]|$)")
-NON_CLAUSE_TYPES = ("table_row", "cis_row")
+NON_CLAUSE_TYPES = ("table_row", "cis_row", "list_item")
+ACRONYM_STOPWORDS = frozenset({"of", "and", "the", "in", "for", "to", "a", "an", "on", "or"})
 
 
 class TermEntry(BaseModel):
@@ -141,6 +142,7 @@ class Stats:
     unresolved_raw: Counter[str] = field(default_factory=Counter)
     cross_policy: int = 0
     self_refs_out: int = 0
+    name_mismatch: int = 0  # R3: section refs whose captured name matches no candidate, left unresolved
 
     def pct(self, policy_id: str | None, doc_type: str, types: tuple[str, ...]) -> tuple[int, int, float]:
         """(resolved, total, percent). Resolved counts clause and container resolutions."""
@@ -276,6 +278,26 @@ def name_score(name: str, heading: str) -> float:
     return float(fuzz.token_set_ratio(name.lower(), heading.lower()))
 
 
+def is_acronym_of(name: str, text: str) -> bool:
+    """True when the name is the initials of the words of text ("PED" for "Pre-Existing Disease")."""
+    letters = re.sub(r"[^A-Za-z]", "", name)
+    if len(letters) < 2 or not name.strip().isupper() and len(name.strip()) > 6:
+        return False
+    words = [w for w in re.split(r"[\s\-/]+", re.sub(r"[()]", " ", text)) if w and w.lower() not in ACRONYM_STOPWORDS]
+    initials = "".join(w[0] for w in words if w[0].isalpha()).upper()
+    return len(words) >= 2 and initials == letters.upper()
+
+
+def clause_name_hit(name: str, clause: Clause) -> bool:
+    """A referenced name matches a clause when it fuzzy-matches the heading or the defined term (token_set_ratio
+    >= NAME_MATCH_MIN), or when it is the acronym of the heading or the defined term."""
+    texts = [clause.heading] + ([clause.defines_term] if clause.defines_term else [])
+    for text in texts:
+        if name_score(name, text) >= NAME_MATCH_MIN or is_acronym_of(name.strip(), text):
+            return True
+    return False
+
+
 def _is_exact(clause: Clause, key: str) -> bool:
     """The clause's own printed number is the key ("B.1"), not a group-form alias ("B.g2.1" answers to "B.1")."""
     return GROUP_SEGMENT_RE.search(clause.section_no.split("#")[0]) is None and normalize_key(clause.section_no) == key
@@ -286,17 +308,9 @@ def name_anchor(index: ClauseIndex, src: Clause, key: str, name: str) -> Resolut
     tried first; when none matches, all clauses of the policy are searched by heading. None when nothing matches."""
     pol = src.policy_id
     key_cands = [c for c in index.by_key.get((pol, key), []) if c.clause_id != src.clause_id]
-    hits = [c for c in key_cands if name_score(name, c.heading) >= NAME_MATCH_MIN]
+    hits = [c for c in key_cands if clause_name_hit(name, c)]
     if not hits:
-        scored = [
-            (name_score(name, c.heading), c)
-            for c in index.named_by_policy.get(pol, [])
-            if c.clause_id != src.clause_id
-        ]
-        scored = [(s, c) for s, c in scored if s >= NAME_MATCH_MIN]
-        if scored:
-            best = max(s for s, _ in scored)
-            hits = [c for s, c in scored if s == best]
+        hits = [c for c in index.named_by_policy.get(pol, []) if c.clause_id != src.clause_id and clause_name_hit(name, c)]
     if not hits:
         return None
     res = pick_clause(hits, src, "R1")
@@ -317,6 +331,10 @@ def resolve_section(index: ClauseIndex, src: Clause, ref_type: str, raw_no: str,
         named = name_anchor(index, src, key, name)
         if named is not None:
             return named
+        # R3: the key has candidates, but the captured name matches none of them (or any clause of the policy).
+        # Resolving to the key candidate would cite the wrong clause ("B.1.49 (PED)" -> Portability), so: unresolved.
+        if any(c.clause_id != src.clause_id for c in index.by_key.get((pol, key), [])):
+            return Resolution("none", reason="name_mismatch")
     direct = index.by_key.get((pol, key), [])
     exact = [c for c in direct if c.clause_id != src.clause_id and _is_exact(c, key)]
     if exact:
@@ -415,6 +433,8 @@ def resolve_clause(src: Clause, index: ClauseIndex, stats: Stats) -> tuple[list[
             continue
         if res.tie_broken:
             stats.tie_broken += 1
+        if res.reason == "name_mismatch":
+            stats.name_mismatch += 1
         for target in res.targets:
             if not target.startswith(f"{src.policy_id}:wording:"):
                 stats.cross_policy += 1  # guard: should stay 0 by construction
@@ -524,7 +544,8 @@ def render_refs_section(terms: list[TermEntry], unresolved: list[Unresolved], st
     lines.append(
         f"External-Act R1 matches dropped: {stats.dropped_external}. Self-matches dropped: {stats.dropped_self}. "
         f"Ties broken by rule: {stats.tie_broken}. Cross-policy refs: {stats.cross_policy}. "
-        f"Self refs in refs_out: {stats.self_refs_out}. Term index entries: {len(terms)}."
+        f"Self refs in refs_out: {stats.self_refs_out}. Term index entries: {len(terms)}. "
+        f"Refs left unresolved by the name-mismatch guard (R3): {stats.name_mismatch}."
     )
     lines.append("")
     lines.append("| policy | doc_type | type | resolved (clause) | container | unresolved |")
